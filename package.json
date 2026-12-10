@@ -1,0 +1,20 @@
+{
+  "name": "ai-lab-platform",
+  "version": "0.1.0",
+  "description": "Cloud-first, scale-to-zero AI Lab platform with AI Video Editor as its first application",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/**/*.test.ts",
+    "start": "node src/index.ts",
+    "docs:verify": "node src/systems/documentation/verify-cli.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}
