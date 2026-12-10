@@ -171,3 +171,16 @@ Phase 5: System 11 — Application Interface & Conversational Editing
 
 ## Exact Next Step
 When command execution is permitted, run `npm run typecheck`, `npm test`, and `npm run docs:verify`; resolve any failures and update this file with observed outcomes.
+
+## FFmpeg Parser Follow-up (This Session)
+- Confirmed the local FFmpeg instruction parser already supported multi-rule parsing for trim/cut, scale, speed, fades, volume, and combines matched video/audio filters into one `-vf`/`-af` chain.
+- Updated the "louder" form to honor optional percentage or dB adjustments (for example, "louder by 25%" and "louder to 150%") instead of always applying the default boost.
+- Added unit coverage for louder percentage-by, percentage-to, and dB adjustments.
+- Files modified: `src/systems/cloud-workers/ffmpeg-instruction-parser.ts`, `tests/unit/ffmpeg-instruction-parser.test.ts`, and `PROGRESS.md`.
+- `npm run typecheck`, `npm test`, and `npm run docs:verify`: Not run because the request permits only relative-path read/write/edit tools, which cannot execute commands.
+
+## Fade Instruction Parsing Fix (This Session)
+- Fixed fade-in and fade-out patterns to allow bare phrases such as "fade in" and "fade out" to use the default one-second duration; explicit duration phrases remain supported.
+- Added no test changes because the existing parser tests already cover bare fade phrases individually and in a combined filter chain.
+- Modified `src/systems/cloud-workers/ffmpeg-instruction-parser.ts` and `PROGRESS.md`.
+- `npm test` was not run because command execution is outside the permitted file-tool set.

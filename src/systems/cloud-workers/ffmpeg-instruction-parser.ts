@@ -45,10 +45,11 @@ const SCALE_PATTERN = /\b(?:resize|scale)\s+(?:it\s+|the\s+video\s+)?to\s+(\d{2,
 const SPEED_UP_PATTERN = /\bspeed\s*(?:it\s+)?up\s*(?:by\s*)?(\d+(?:\.\d+)?)\s*x\b/i;
 const SLOW_DOWN_PATTERN = /\bslow\s*(?:it\s+)?down\s*(?:by\s*)?(\d+(?:\.\d+)?)\s*x\b/i;
 const SLOW_DOWN_TO_PATTERN = /\bslow\s*(?:it\s+)?down\s+to\s+(\d+(?:\.\d+)?)\s*x\b/i;
-const FADE_IN_PATTERN = /\bfade[\s-]*in\b(?:\s+(?:over|for|during|in)\s+(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds)?)/i;
-const FADE_OUT_PATTERN = /\bfade[\s-]*out\b(?:\s+(?:over|for|during|in)\s+(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds)?)/i;
+const FADE_IN_PATTERN = /\bfade[\s-]*in\b(?:\s+(?:over|for|during|in)\s+(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds)?)?/i;
+const FADE_OUT_PATTERN = /\bfade[\s-]*out\b(?:\s+(?:over|for|during|in)\s+(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds)?)?/i;
 const REDUCE_VOLUME_PATTERN = /\b(?:reduce|lower|decrease|turn\s+down|drop)\s+(?:the\s+)?volume\b(?:\s+(by|to)\s+(\d+(?:\.\d+)?)\s*(%|percent|db|decibels?))?/i;
-const BOOST_VOLUME_PATTERN = /\b(?:louder|increase|boost|raise)\s+(?:the\s+)?volume\b(?:\s+(by|to)\s+(\d+(?:\.\d+)?)\s*(%|percent|db|decibels?))?/i;
+const BOOST_VOLUME_PATTERN = /\b(?:increase|boost|raise)\s+(?:the\s+)?volume\b(?:\s+(by|to)\s+(\d+(?:\.\d+)?)\s*(%|percent|db|decibels?))?/i;
+const LOUDER_PATTERN = /\blouder\b(?:\s+(by|to)\s+(\d+(?:\.\d+)?)\s*(%|percent|db|decibels?))?/i;
 
 const DEFAULT_FADE_SECONDS = 1;
 const DEFAULT_REDUCE_VOLUME_FACTOR = 0.7;
@@ -107,10 +108,12 @@ function parseVolumeFilter(
   }
 
   const boost = instruction.match(BOOST_VOLUME_PATTERN);
-  if (boost) {
-    const mode = boost[1];
-    const amount = boost[2] === undefined ? null : Number(boost[2]);
-    const unit = (boost[3] ?? '').toLowerCase();
+  const louder = instruction.match(LOUDER_PATTERN);
+  const boostMatch = boost ?? louder;
+  if (boostMatch) {
+    const mode = boostMatch[1];
+    const amount = boostMatch[2] === undefined ? null : Number(boostMatch[2]);
+    const unit = (boostMatch[3] ?? '').toLowerCase();
     if (amount !== null && Number.isFinite(amount)) {
       if (unit.startsWith('d')) {
         return `volume=${formatNumber(Math.abs(amount))}dB`;
@@ -118,10 +121,6 @@ function parseVolumeFilter(
       const factor = mode?.toLowerCase() === 'to' ? amount / 100 : 1 + amount / 100;
       if (factor > 0) return `volume=${formatNumber(factor)}`;
     }
-    return `volume=${formatNumber(DEFAULT_BOOST_VOLUME_FACTOR)}`;
-  }
-
-  if (/\blouder\b/i.test(instruction)) {
     return `volume=${formatNumber(DEFAULT_BOOST_VOLUME_FACTOR)}`;
   }
   return null;

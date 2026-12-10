@@ -101,6 +101,9 @@ describe('FFmpeg instruction parser', () => {
     assert.equal(valueAfter(argsFor('reduce volume by 30%'), '-af'), 'volume=0.7');
     assert.equal(valueAfter(argsFor('lower volume to 50%'), '-af'), 'volume=0.5');
     assert.equal(valueAfter(argsFor('make it louder'), '-af'), 'volume=1.2');
+    assert.equal(valueAfter(argsFor('make it louder by 25%'), '-af'), 'volume=1.25');
+    assert.equal(valueAfter(argsFor('make it louder to 150%'), '-af'), 'volume=1.5');
+    assert.equal(valueAfter(argsFor('make it louder by 2 dB'), '-af'), 'volume=2dB');
     assert.equal(valueAfter(argsFor('reduce volume by 3 dB'), '-af'), 'volume=-3dB');
     assert.equal(valueAfter(argsFor('boost volume by 2 dB'), '-af'), 'volume=2dB');
   });
