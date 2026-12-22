@@ -189,3 +189,30 @@ When command execution is permitted, run `npm run typecheck`, `npm test`, and `n
 - Before any code change, `npm run typecheck`, `npm test` (134 passed, 0 failed) and `npm run docs:verify` (15/15) all passed. This supersedes the "not run" notes above.
 - Added `tests/integration/e2e-ffmpeg.test.ts`: real FFmpeg render of a generated clip through load, edit, QA, approval and sign-off. `npm test` now requires `ffmpeg` and `ffprobe` on PATH.
 - Run all checks with `bash scripts/check.sh`.
+
+## CARD-002: Edit the Most Recently Loaded Video (2026-12-22, ACCEPTED, `fb3d32a`)
+- `edit` sends only the newest `original_video` of the active project; before, the first loaded video was edited.
+- Checker PASS; mutation check went red and back to green. `scripts/check.sh`: 136 passed, 0 failed.
+
+## CARD-003: Reject Unrecognised Edit Instructions (BLOCKED, not merged)
+- Rejected by the Checker three times. The latest work is in `tasks/blocked/CARD-003.patch`; details are in `tasks/BACKLOG.md`.
+- Until it is merged, an unrecognised instruction still re-encodes the video unchanged.
+- The patch now needs `git apply --3way tasks/blocked/CARD-003.patch`. With it applied, 180 of 181 tests pass:
+  the CARD-006 CLI test uses `edit slow cuts`, which the patch rejects.
+
+## CARD-004: Final Export Only After Sign-off (2026-12-22, ACCEPTED, `758d3d8`)
+- Explicit sign-off writes a `final_export` copy of the job's own preview, verified by hash. A job with no rendered preview is refused.
+- Exports are under `<asset root>/APPLICATIONS/VIDEO-EDITOR/EXPORTS/<project>/`; the CLI does not print the path.
+- Checker PASS; mutation checks went red and back to green. `scripts/check.sh`: 146 passed, 0 failed.
+
+## CARD-005: Approvals Bound to One Job (2026-12-22, ACCEPTED, `bdea6e9`)
+- A new job can no longer inherit another job's approval. Existing databases gain a `job_id` column; old approvals cannot sign off.
+- Checker PASS; mutation checks went red and back to green. `scripts/check.sh`: 152 passed, 0 failed.
+
+## CARD-006: Sign-off QA Scoped to the Job (2026-12-22, ACCEPTED, `a263be3`)
+- Sign-off counts only QA reports on the job's own `preview_video`; with none it is refused unless the QA policy is `ignore`.
+- The CLI's `qa`, `signoff` and post-edit QA use the active job only. With no active job, `qa` still shows the project's latest report.
+- Checker PASS; mutation checks went red and back to green. `scripts/check.sh`: 160 passed, 0 failed.
+
+## Status: PAUSED
+Open items are in `tasks/BACKLOG.md`. Say `resume project` to continue from `tasks/RUN_STATE.json`.

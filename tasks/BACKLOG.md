@@ -11,7 +11,7 @@ Found by reading the code on 2026-12-22; not yet reproduced.
 Node's maximum string length (about 512 MiB of characters) caps this at roughly 400 MB of video.
 
 ## CARD-003: BLOCKED after a third Checker rejection (not merged)
-Unmerged work is in `tasks/blocked/CARD-003.patch` (apply with `git apply`). It passed 173/173 tests but was rejected.
+Unmerged work is in `tasks/blocked/CARD-003.patch` (apply with `git apply --3way`; after CARD-006, change `edit slow cuts` in its CLI test to a supported instruction). It passed 173/173 tests but was rejected.
 
 - Fixed in the patch: false "Render rules applied" for an empty source and for an audio-only source.
 - Open (reproduced by the Checker): the trim guard and fade-out timing use the file duration, not the video stream duration.
@@ -29,7 +29,8 @@ On this branch, unrecognised instructions therefore still re-encode the video un
 
 ## From the CARD-004 review (not fixed)
 - Fixed in CARD-005: approvals are now bound to one job.
-- The QA gate is still per project: sign-off reads the latest project QA report, which may belong to another job.
+- Fixed in CARD-006: sign-off reads only QA of the job's own preview.
+- With no active job, the CLI `qa` command still shows the latest report of the whole project. The CLI cannot re-run QA.
 - The CLI cannot retry after a failed export write (the approval is used up) and does not print the export path.
   Exports are under `<asset root>/APPLICATIONS/VIDEO-EDITOR/EXPORTS/<project>/`.
 - A crash between writing the export file and recording it leaves a file that blocks a retry for that job.

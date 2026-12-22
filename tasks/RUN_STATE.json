@@ -1,10 +1,10 @@
 {
-  "status": "STOPPED",
+  "status": "PAUSED",
   "branch": "claude/magical-brahmagupta-ognyx7",
   "active_card": null,
   "next_card": null,
-  "step": "end_of_run",
-  "pushes_used": 5,
+  "step": "paused_after_CARD-006",
+  "pushes_used": 6,
   "push_cap": 6,
   "pause_command": "pause project",
   "resume_command": "resume project",
@@ -37,12 +37,19 @@
       "reject_count": 0,
       "checker": "PASS",
       "commit": "bdea6e9"
+    },
+    "CARD-006": {
+      "status": "ACCEPTED",
+      "reject_count": 0,
+      "checker": "PASS",
+      "commit": "a263be3"
     }
   },
   "notes": [
     "CARD-003 reject 1: empty source skipped FFmpeg but CLI still reported rules as applied",
     "CARD-003 reject 2: audio-only source reported video rules as applied. BLOCKED; not merged.",
     "User unblocked CARD-003 for one final pass after CARD-005; 2 more pushes allowed.",
-    "CARD-003 final pass rejected: false rules-applied output when video is shorter than the file or a trim lands at the end. BLOCKED; not merged."
+    "CARD-003 final pass rejected: false rules-applied output when video is shorter than the file or a trim lands at the end. BLOCKED; not merged.",
+    "Paused after CARD-006; push cap reached (6 of 6). CARD-003 stays BLOCKED."
   ]
 }
