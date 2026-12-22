@@ -9,3 +9,19 @@ Found by reading the code on 2026-12-22; not yet reproduced.
 ## Problem 5: large renders will probably fail
 `src/systems/cloud-workers/simulated-worker.ts` returns the rendered file as `contentBase64`.
 Node's maximum string length (about 512 MiB of characters) caps this at roughly 400 MB of video.
+
+## CARD-003: BLOCKED after two Checker rejections (not merged)
+Unmerged work is in `tasks/blocked/CARD-003.patch` (apply with `git apply`). It passed 153/153 tests but was rejected.
+
+- Rejection 1 (fixed in the patch): an empty source skipped FFmpeg, yet the CLI printed "Render rules applied".
+- Rejection 2 (open): an audio-only file with a video extension gets "Render rules applied" for resize and fade
+  rules that never ran. `probeMedia` does not check for a video stream. Suggested fix: reject a source with no
+  video stream (cover art does not count) and add a test.
+
+On this branch, unrecognised instructions therefore still re-encode the video unchanged.
+
+## Other parser gaps seen during CARD-003 review (not fixed)
+- `reduce volume by 100%` or `to 0%` silently becomes 70% volume.
+- Unsupported parts of a partly recognised instruction are ignored without a warning.
+- If `ffprobe` fails, the source is treated as having no audio and unknown duration.
+- Trim combined with speed and fade-out places the fade-out at the wrong time.
