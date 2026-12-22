@@ -25,3 +25,11 @@ On this branch, unrecognised instructions therefore still re-encode the video un
 - Unsupported parts of a partly recognised instruction are ignored without a warning.
 - If `ffprobe` fails, the source is treated as having no audio and unknown duration.
 - Trim combined with speed and fade-out places the fade-out at the wrong time.
+
+## From the CARD-004 review (not fixed)
+- **High:** approvals and the QA gate are per project, not per job. A new job can inherit an abandoned job's approval;
+  one left at `review_qa_report` would let `signoff` export a new preview without repeating the review steps.
+- The CLI cannot retry after a failed export write (the approval is used up) and does not print the export path.
+  Exports are under `<asset root>/APPLICATIONS/VIDEO-EDITOR/EXPORTS/<project>/`.
+- A crash between writing the export file and recording it leaves a file that blocks a retry for that job.
+- Concurrent sign-offs of one job could write two exports.

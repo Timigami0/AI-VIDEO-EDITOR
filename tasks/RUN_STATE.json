@@ -1,10 +1,10 @@
 {
-  "status": "RUNNING",
+  "status": "STOPPED",
   "branch": "claude/magical-brahmagupta-ognyx7",
-  "active_card": "CARD-004",
+  "active_card": null,
   "next_card": null,
-  "step": "worker",
-  "pushes_used": 2,
+  "step": "end_of_run",
+  "pushes_used": 3,
   "push_cap": 6,
   "pause_command": "pause project",
   "resume_command": "resume project",
@@ -17,7 +17,8 @@
     "CARD-002": {
       "status": "ACCEPTED",
       "reject_count": 0,
-      "checker": "PASS"
+      "checker": "PASS",
+      "commit": "fb3d32a"
     },
     "CARD-003": {
       "status": "BLOCKED",
@@ -26,8 +27,10 @@
       "patch": "tasks/blocked/CARD-003.patch"
     },
     "CARD-004": {
-      "status": "IN_PROGRESS",
-      "reject_count": 0
+      "status": "ACCEPTED",
+      "reject_count": 0,
+      "checker": "PASS",
+      "commit": "758d3d8"
     }
   },
   "notes": [
