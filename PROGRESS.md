@@ -184,3 +184,8 @@ When command execution is permitted, run `npm run typecheck`, `npm test`, and `n
 - Added no test changes because the existing parser tests already cover bare fade phrases individually and in a combined filter chain.
 - Modified `src/systems/cloud-workers/ffmpeg-instruction-parser.ts` and `PROGRESS.md`.
 - `npm test` was not run because command execution is outside the permitted file-tool set.
+## CARD-001: Verified Baseline (2026-12-22)
+- Environment: Linux cloud container, Node.js 22.24.0, npm 10.9.9, FFmpeg/FFprobe 6.1.1; dependencies installed with `npm ci`.
+- Before any code change, `npm run typecheck`, `npm test` (134 passed, 0 failed) and `npm run docs:verify` (15/15) all passed. This supersedes the "not run" notes above.
+- Added `tests/integration/e2e-ffmpeg.test.ts`: real FFmpeg render of a generated clip through load, edit, QA, approval and sign-off. `npm test` now requires `ffmpeg` and `ffprobe` on PATH.
+- Run all checks with `bash scripts/check.sh`.
