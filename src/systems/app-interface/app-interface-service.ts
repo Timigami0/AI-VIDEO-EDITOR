@@ -31,17 +31,23 @@ export class AppInterfaceService {
     };
   }
 
-  getReviewSnapshot(projectId: string): ReviewSnapshot {
+  /** The snapshot's approval is the given job's own; without a job there is none. */
+  getReviewSnapshot(projectId: string, jobId?: string): ReviewSnapshot {
+    const approval = jobId ? this.ports.getApprovalByJob(jobId) : null;
     return {
       projectId,
-      approval: this.ports.getApprovalByProject(projectId),
+      approval: approval?.projectId === projectId ? approval : null,
       previews: this.ports.listProjectAssets(projectId, 'preview_video'),
       qaReports: this.ports.listQAReports(projectId),
     };
   }
 
-  async beginApproval(input: { projectId: string; actor: string; qaErrorPolicy?: QAErrorPolicy }): Promise<ApprovalState> {
-    const existing = this.ports.getApprovalByProject(input.projectId);
+  async beginApproval(input: { projectId: string; jobId: string; actor: string; qaErrorPolicy?: QAErrorPolicy }): Promise<ApprovalState> {
+    if (!input.jobId) throw new Error('A job id is required to begin approval');
+    if (this.ports.getJob(input.jobId).projectId !== input.projectId) {
+      throw new Error(`Job ${input.jobId} does not belong to project ${input.projectId}`);
+    }
+    const existing = this.ports.getApprovalByJob(input.jobId);
     if (existing && existing.status !== 'completed') return existing;
     return this.ports.initiateApproval(input);
   }
@@ -55,8 +61,8 @@ export class AppInterfaceService {
     if (job.state !== 'AWAITING_APPROVAL') {
       return { success: false, error: `Job is not awaiting approval: ${job.id} (${job.state})` };
     }
-    const approval = this.ports.getApprovalByProject(job.projectId);
-    if (!approval || approval.id !== approvalId) {
+    const approval = this.ports.getApproval(approvalId);
+    if (!approval || approval.projectId !== job.projectId || approval.jobId !== job.id) {
       return { success: false, error: `Approval ${approvalId} does not match job ${job.id}` };
     }
     // Verified before the approval is finalised, so a job with nothing to export stays reviewable.
@@ -151,7 +157,8 @@ export function createAppInterfacePorts(deps: {
     listQAReports: (projectId, limit) => limit === undefined
       ? deps.qualityAssurance.listReports(projectId)
       : deps.qualityAssurance.listReports(projectId, limit),
-    getApprovalByProject: (projectId) => deps.approvals.getApprovalByProject(projectId),
+    getApproval: (approvalId) => deps.approvals.getApproval(approvalId),
+    getApprovalByJob: (jobId) => deps.approvals.getApprovalByJob(jobId),
     initiateApproval: (input) => deps.approvals.initiateApproval(input),
     transition: (input) => deps.approvals.transition(input),
     finalizeExport: (approvalId, actor, options) => deps.approvals.finalizeExport(approvalId, actor, options),

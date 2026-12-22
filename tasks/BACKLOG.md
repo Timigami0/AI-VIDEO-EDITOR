@@ -27,8 +27,8 @@ On this branch, unrecognised instructions therefore still re-encode the video un
 - Trim combined with speed and fade-out places the fade-out at the wrong time.
 
 ## From the CARD-004 review (not fixed)
-- **High:** approvals and the QA gate are per project, not per job. A new job can inherit an abandoned job's approval;
-  one left at `review_qa_report` would let `signoff` export a new preview without repeating the review steps.
+- Fixed in CARD-005: approvals are now bound to one job.
+- The QA gate is still per project: sign-off reads the latest project QA report, which may belong to another job.
 - The CLI cannot retry after a failed export write (the approval is used up) and does not print the export path.
   Exports are under `<asset root>/APPLICATIONS/VIDEO-EDITOR/EXPORTS/<project>/`.
 - A crash between writing the export file and recording it leaves a file that blocks a retry for that job.

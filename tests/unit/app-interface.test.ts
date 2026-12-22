@@ -68,7 +68,7 @@ async function exportFixture(t: TestContext, previews: Buffer[] = [PREVIEW_BYTES
   assert.equal(qa.overallSeverity, 'pass');
 
   const reviewedApproval = async () => {
-    const approval = await platform.appInterface.beginApproval({ projectId, actor: 'editor' });
+    const approval = await platform.appInterface.beginApproval({ projectId, jobId: job.id, actor: 'editor' });
     for (const toStep of APPROVAL_STEPS.slice(1, 6)) {
       assert.ok((await platform.appInterface.transitionApproval({ approvalId: approval.id, toStep, actor: 'editor' })).success);
     }
@@ -111,10 +111,11 @@ function harness() {
       calls.qaQuery = projectId;
       return [];
     },
-    getApprovalByProject: () => approval,
+    getApproval: (approvalId) => (approval?.id === approvalId ? approval : null),
+    getApprovalByJob: (jobId) => (approval?.jobId === jobId ? approval : null),
     async initiateApproval(input) {
       calls.initiate = input;
-      approval = { id: 'approval-1', projectId: input.projectId, status: 'in_progress' } as ApprovalState;
+      approval = { id: 'approval-1', projectId: input.projectId, jobId: input.jobId, status: 'in_progress' } as ApprovalState;
       return approval;
     },
     async transition(input) {
@@ -210,7 +211,7 @@ describe('Application Interface System 11', () => {
 
   it('integrates approval initiation, transitions, and explicit final sign-off', async () => {
     const { service, calls } = harness();
-    const approval = await service.beginApproval({ projectId: 'project-1', actor: 'editor', qaErrorPolicy: 'block' });
+    const approval = await service.beginApproval({ projectId: 'project-1', jobId: 'job-1', actor: 'editor', qaErrorPolicy: 'block' });
     assert.equal(approval.id, 'approval-1');
     let currentApproval = approval;
     for (const toStep of APPROVAL_STEPS.slice(1, 6)) {
@@ -222,7 +223,7 @@ describe('Application Interface System 11', () => {
     const signOff = await service.signOffExport(approval.id, 'editor', 'job-1');
     assert.equal(signOff.success, true);
     assert.equal(signOff.approval?.status, 'completed');
-    assert.deepEqual(calls.initiate, { projectId: 'project-1', actor: 'editor', qaErrorPolicy: 'block' });
+    assert.deepEqual(calls.initiate, { projectId: 'project-1', jobId: 'job-1', actor: 'editor', qaErrorPolicy: 'block' });
     assert.equal(calls.completeJob, 'job-1');
     assert.deepEqual(calls.transition, { approvalId: approval.id, toStep: 'review_qa_report', actor: 'editor' });
     assert.deepEqual(calls.signOff, { approvalId: approval.id, actor: 'editor' });
@@ -232,7 +233,7 @@ describe('Application Interface System 11', () => {
   it('surfaces QA-gate denial instead of auto-approving', async () => {
     const { service, calls } = harness();
     calls.blockSignOff = true;
-    const approval = await service.beginApproval({ projectId: 'project-1', actor: 'editor' });
+    const approval = await service.beginApproval({ projectId: 'project-1', jobId: 'job-1', actor: 'editor' });
     for (const toStep of APPROVAL_STEPS.slice(1, 6)) {
       await service.transitionApproval({ approvalId: approval.id, toStep, actor: 'editor' });
     }
@@ -328,6 +329,7 @@ describe('Application Interface System 11', () => {
 
       let approval = await platform.appInterface.beginApproval({
         projectId: 'integrated-project',
+        jobId: started.job.id,
         actor: 'editor',
         qaErrorPolicy: 'block',
       });
@@ -394,7 +396,7 @@ describe('Application Interface System 11', () => {
 
   it('creates no export when sign-off is refused', async (t) => {
     const f = await exportFixture(t);
-    const early = await f.platform.appInterface.beginApproval({ projectId: f.projectId, actor: 'editor' });
+    const early = await f.platform.appInterface.beginApproval({ projectId: f.projectId, jobId: f.jobId, actor: 'editor' });
     const refuse = async (approvalId: string, jobId = f.jobId) => {
       const result = await f.platform.appInterface.signOffExport(approvalId, 'reviewer', jobId);
       assert.equal(result.success, false);
@@ -444,6 +446,68 @@ describe('Application Interface System 11', () => {
       assert.deepEqual(f.exports(), []);
     });
   }
+
+  it('never lets a new job inherit the approval abandoned by another job', async (t) => {
+    const f = await exportFixture(t, [PREVIEW_BYTES, PREVIEW_BYTES]);
+    const abandoned = await f.reviewedApproval();
+    assert.equal(abandoned.currentStep, 'review_qa_report');
+    const [source] = f.platform.registry.listProjectAssets(f.projectId, 'original_video');
+    const { job } = await f.platform.appInterface.startEditingJob({
+      projectId: f.projectId,
+      actor: 'editor',
+      styleProfileId: 'style-talking-head-yellow-highlight',
+      sourceAssetIds: [source!.id],
+      instruction: 'Make cuts faster',
+      idempotencyKey: 'export-project-edit-2',
+    });
+    assert.equal(job.state, 'AWAITING_APPROVAL');
+
+    const refused = await f.platform.appInterface.signOffExport(abandoned.id, 'reviewer', job.id);
+    assert.equal(refused.success, false);
+    assert.match(refused.error ?? '', /does not match job/);
+    assert.deepEqual(f.platform.approvals.getApproval(abandoned.id), abandoned);
+    assert.deepEqual(f.exports(), []);
+    assert.equal(f.platform.resourceManager.jobStateManager.getJob(job.id).state, 'AWAITING_APPROVAL');
+
+    const fresh = await f.platform.appInterface.beginApproval({ projectId: f.projectId, jobId: job.id, actor: 'editor' });
+    assert.notEqual(fresh.id, abandoned.id);
+    assert.equal(fresh.jobId, job.id);
+    assert.equal(fresh.currentStep, 'review_editing_plan');
+    // Each job still resumes its own unfinished approval.
+    assert.equal((await f.platform.appInterface.beginApproval({ projectId: f.projectId, jobId: f.jobId, actor: 'editor' })).id, abandoned.id);
+    assert.equal((await f.platform.appInterface.beginApproval({ projectId: f.projectId, jobId: job.id, actor: 'editor' })).id, fresh.id);
+    assert.equal(f.platform.appInterface.getReviewSnapshot(f.projectId, job.id).approval?.id, fresh.id);
+    assert.equal(f.platform.appInterface.getReviewSnapshot(f.projectId, f.jobId).approval?.id, abandoned.id);
+    assert.equal(f.platform.appInterface.getReviewSnapshot(f.projectId).approval, null);
+    assert.equal(f.platform.appInterface.getReviewSnapshot('another-project', job.id).approval, null);
+  });
+
+  it('refuses to sign off an approval that has no job id', async (t) => {
+    const f = await exportFixture(t);
+    const unbound = await f.platform.approvals.initiateApproval({ projectId: f.projectId, actor: 'editor' });
+    for (const toStep of APPROVAL_STEPS.slice(1, 6)) {
+      assert.ok((await f.platform.appInterface.transitionApproval({ approvalId: unbound.id, toStep, actor: 'editor' })).success);
+    }
+    const before = f.platform.approvals.getApproval(unbound.id);
+
+    const result = await f.platform.appInterface.signOffExport(unbound.id, 'reviewer', f.jobId);
+
+    assert.equal(result.success, false);
+    assert.match(result.error ?? '', /does not match job/);
+    assert.deepEqual(f.platform.approvals.getApproval(unbound.id), before);
+    assert.deepEqual(f.exports(), []);
+    assert.equal(f.jobState(), 'AWAITING_APPROVAL');
+  });
+
+  it('refuses to begin an approval without a job of that project', async (t) => {
+    const f = await exportFixture(t);
+    const begin = (projectId: string, jobId: string) => f.platform.appInterface.beginApproval({ projectId, jobId, actor: 'editor' });
+    await assert.rejects(begin(f.projectId, ''), /job id is required/i);
+    await assert.rejects(begin(f.projectId, 'job-unknown'));
+    await assert.rejects(begin('another-project', f.jobId), /does not belong/);
+    assert.deepEqual(f.platform.approvals.getApprovalHistory(f.projectId), []);
+    assert.deepEqual(f.platform.approvals.getApprovalHistory('another-project'), []);
+  });
 
   it('reports a failed export write, keeps the job open, and needs a fresh approval to retry', async (t) => {
     const f = await exportFixture(t);

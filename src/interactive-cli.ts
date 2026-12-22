@@ -179,7 +179,7 @@ export async function runInteractiveEditor(
           } else {
             write('No rendered output was produced, so a QA report could not be created.');
           }
-          const approval = await platform.appInterface.beginApproval({ projectId, actor: 'interactive-user', qaErrorPolicy: 'block' });
+          const approval = await platform.appInterface.beginApproval({ projectId, jobId: activeJobId, actor: 'interactive-user', qaErrorPolicy: 'block' });
           write(`System 10 approval ${approval.id} is at ${approval.currentStep}; no sign-off was performed.`);
         } else if (command === 'preview' && !argument) {
           if (!projectId) {
@@ -208,9 +208,9 @@ export async function runInteractiveEditor(
             write('Set or load a project first.');
             continue;
           }
-          const approval = platform.appInterface.getReviewSnapshot(projectId).approval;
+          const approval = platform.appInterface.getReviewSnapshot(projectId, activeJobId).approval;
           if (!approval) {
-            write('No approval workflow exists for this project.');
+            write('No approval workflow exists for the active job.');
             continue;
           }
           write(`Approval ${approval.id}: ${approval.status}; current step ${approval.currentStep}.`);
@@ -220,9 +220,9 @@ export async function runInteractiveEditor(
             write('Set or load a project first.');
             continue;
           }
-          const approval = platform.appInterface.getReviewSnapshot(projectId).approval;
+          const approval = platform.appInterface.getReviewSnapshot(projectId, activeJobId).approval;
           if (!approval) {
-            write('No approval workflow exists. Run an edit first.');
+            write('No approval workflow exists for the active job. Run an edit first.');
             continue;
           }
           if (approval.currentStep === 'review_qa_report') {
@@ -246,7 +246,7 @@ export async function runInteractiveEditor(
             write('No active job is available for sign-off.');
             continue;
           }
-          const approval = platform.appInterface.getReviewSnapshot(projectId).approval;
+          const approval = platform.appInterface.getReviewSnapshot(projectId, activeJobId).approval;
           if (!approval || approval.currentStep !== 'review_qa_report') {
             write('Complete the human approval steps through review_qa_report before sign-off.');
             continue;

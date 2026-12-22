@@ -1,10 +1,10 @@
 {
-  "status": "STOPPED",
+  "status": "RUNNING",
   "branch": "claude/magical-brahmagupta-ognyx7",
-  "active_card": null,
+  "active_card": "CARD-003",
   "next_card": null,
-  "step": "end_of_run",
-  "pushes_used": 3,
+  "step": "worker",
+  "pushes_used": 4,
   "push_cap": 6,
   "pause_command": "pause project",
   "resume_command": "resume project",
@@ -21,7 +21,7 @@
       "commit": "fb3d32a"
     },
     "CARD-003": {
-      "status": "BLOCKED",
+      "status": "IN_PROGRESS",
       "reject_count": 2,
       "checker": "FAIL",
       "patch": "tasks/blocked/CARD-003.patch"
@@ -31,10 +31,16 @@
       "reject_count": 0,
       "checker": "PASS",
       "commit": "758d3d8"
+    },
+    "CARD-005": {
+      "status": "ACCEPTED",
+      "reject_count": 0,
+      "checker": "PASS"
     }
   },
   "notes": [
     "CARD-003 reject 1: empty source skipped FFmpeg but CLI still reported rules as applied",
-    "CARD-003 reject 2: audio-only source reported video rules as applied. BLOCKED; not merged."
+    "CARD-003 reject 2: audio-only source reported video rules as applied. BLOCKED; not merged.",
+    "User unblocked CARD-003 for one final pass after CARD-005; 2 more pushes allowed."
   ]
 }

@@ -786,6 +786,39 @@ describe('Approval Workflow System', () => {
     });
   });
 
+  describe('Job binding', () => {
+    it('persists the job id and looks approvals up by job', async () => {
+      const first = await approvalService.initiateApproval({ projectId: 'bound', jobId: 'job-a', actor: 'editor' });
+      const second = await approvalService.initiateApproval({ projectId: 'bound', jobId: 'job-b', actor: 'editor' });
+      assert.equal(approvalService.getApproval(first.id)?.jobId, 'job-a');
+      assert.equal(approvalService.getApprovalByJob('job-a')?.id, first.id);
+      assert.equal(approvalService.getApprovalByJob('job-b')?.id, second.id);
+      assert.equal(approvalService.getApprovalByJob('job-c'), null);
+    });
+
+    it('adds the job column to an existing table and leaves old rows unbound', async () => {
+      db.exec(`DROP TABLE approval_transitions; DROP TABLE approvals;
+        CREATE TABLE approvals (
+          id TEXT PRIMARY KEY, schema_version TEXT NOT NULL, project_id TEXT NOT NULL,
+          current_step TEXT NOT NULL, status TEXT NOT NULL, steps_json TEXT NOT NULL,
+          qa_error_policy TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        )`);
+      db.prepare('INSERT INTO approvals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        'appr-old', '1', 'legacy', 'review_qa_report', 'in_progress', JSON.stringify(createInitialStepState()),
+        'block', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z',
+      );
+
+      const upgraded = createTestApprovalService();
+      createTestApprovalService(); // a second start must not try to add the column again
+
+      const old = upgraded.getApproval('appr-old');
+      assert.equal(old?.currentStep, 'review_qa_report');
+      assert.equal(old?.jobId, undefined);
+      const added = await upgraded.initiateApproval({ projectId: 'legacy', jobId: 'job-new', actor: 'editor' });
+      assert.equal(upgraded.getApprovalByJob('job-new')?.id, added.id);
+    });
+  });
+
   describe('Final Export Approval', () => {
     it('prevents auto-approval without explicit sign-off', async () => {
       const approval = await initiateTestApproval(approvalService, { qaErrorPolicy: 'ignore' });

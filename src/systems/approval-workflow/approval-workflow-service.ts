@@ -63,6 +63,34 @@ function isValidQAErrorPolicy(policy: string): policy is QAErrorPolicy {
   return QA_ERROR_POLICIES.includes(policy as QAErrorPolicy);
 }
 
+interface ApprovalRow {
+  id: string;
+  schema_version: string;
+  project_id: string;
+  job_id: string | null;
+  current_step: string;
+  status: string;
+  steps_json: string;
+  qa_error_policy: string;
+  created_at: string;
+  updated_at: string;
+}
+
+function toApprovalState(row: ApprovalRow): ApprovalState {
+  return {
+    id: row.id,
+    schemaVersion: row.schema_version,
+    projectId: row.project_id,
+    ...(row.job_id !== null ? { jobId: row.job_id } : {}),
+    currentStep: row.current_step as ApprovalStep,
+    status: row.status as ApprovalStatus,
+    steps: JSON.parse(row.steps_json) as Record<ApprovalStep, StepState>,
+    qaErrorPolicy: row.qa_error_policy as QAErrorPolicy,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
 function validateTransition(
   currentStep: ApprovalStep,
   toStep: ApprovalStep,
@@ -150,10 +178,15 @@ export class ApprovalWorkflowService {
       );
       CREATE INDEX IF NOT EXISTS idx_approval_transitions_approval ON approval_transitions(approval_id, created_at DESC);
     `);
+    // Added after the table first shipped; existing rows stay NULL and so can never sign off a job.
+    const columns = this.db.prepare('PRAGMA table_info(approvals)').all() as Array<{ name: string }>;
+    if (!columns.some((column) => column.name === 'job_id')) {
+      this.db.exec('ALTER TABLE approvals ADD COLUMN job_id TEXT');
+    }
   }
 
   async initiateApproval(input: InitiateApprovalInput): Promise<ApprovalState> {
-    const { projectId, qaErrorPolicy, actor, initialComment } = input;
+    const { projectId, jobId, qaErrorPolicy, actor, initialComment } = input;
     const effectiveQaErrorPolicy = qaErrorPolicy ?? this.config.qaErrorPolicy ?? DEFAULT_APPROVAL_CONFIG.qaErrorPolicy;
 
     const id = createId('appr');
@@ -173,6 +206,7 @@ export class ApprovalWorkflowService {
       id,
       schemaVersion: SCHEMA_VERSION,
       projectId,
+      ...(jobId !== undefined ? { jobId } : {}),
       currentStep: 'review_editing_plan',
       status: 'in_progress',
       steps,
@@ -183,13 +217,14 @@ export class ApprovalWorkflowService {
 
     this.db
       .prepare(
-        `INSERT INTO approvals (id, schema_version, project_id, current_step, status, steps_json, qa_error_policy, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO approvals (id, schema_version, project_id, job_id, current_step, status, steps_json, qa_error_policy, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         approvalState.id,
         approvalState.schemaVersion,
         approvalState.projectId,
+        approvalState.jobId ?? null,
         approvalState.currentStep,
         approvalState.status,
         JSON.stringify(approvalState.steps),
@@ -212,7 +247,7 @@ export class ApprovalWorkflowService {
       action: 'initiate_approval',
       actor,
       outcome: 'allowed',
-      details: { approvalId: id, projectId, qaErrorPolicy: effectiveQaErrorPolicy, ...(initialComment !== undefined ? { initialComment } : {}) },
+      details: { approvalId: id, projectId, ...(jobId !== undefined ? { jobId } : {}), qaErrorPolicy: effectiveQaErrorPolicy, ...(initialComment !== undefined ? { initialComment } : {}) },
     });
 
     this.logger.info('Approval workflow initiated', { approvalId: id, projectId, actor });
@@ -569,65 +604,22 @@ export class ApprovalWorkflowService {
   getApproval(approvalId: string): ApprovalState | null {
     const row = this.db
       .prepare('SELECT * FROM approvals WHERE id = ?')
-      .get(approvalId) as
-      | {
-          id: string;
-          schema_version: string;
-          project_id: string;
-          current_step: string;
-          status: string;
-          steps_json: string;
-          qa_error_policy: string;
-          created_at: string;
-          updated_at: string;
-        }
-      | undefined;
-
-    if (!row) return null;
-
-    return {
-      id: row.id,
-      schemaVersion: row.schema_version,
-      projectId: row.project_id,
-      currentStep: row.current_step as ApprovalStep,
-      status: row.status as ApprovalStatus,
-      steps: JSON.parse(row.steps_json) as Record<ApprovalStep, StepState>,
-      qaErrorPolicy: row.qa_error_policy as QAErrorPolicy,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    };
+      .get(approvalId) as ApprovalRow | undefined;
+    return row ? toApprovalState(row) : null;
   }
 
   getApprovalByProject(projectId: string): ApprovalState | null {
     const row = this.db
       .prepare('SELECT * FROM approvals WHERE project_id = ? ORDER BY updated_at DESC LIMIT 1')
-      .get(projectId) as
-      | {
-          id: string;
-          schema_version: string;
-          project_id: string;
-          current_step: string;
-          status: string;
-          steps_json: string;
-          qa_error_policy: string;
-          created_at: string;
-          updated_at: string;
-        }
-      | undefined;
+      .get(projectId) as ApprovalRow | undefined;
+    return row ? toApprovalState(row) : null;
+  }
 
-    if (!row) return null;
-
-    return {
-      id: row.id,
-      schemaVersion: row.schema_version,
-      projectId: row.project_id,
-      currentStep: row.current_step as ApprovalStep,
-      status: row.status as ApprovalStatus,
-      steps: JSON.parse(row.steps_json) as Record<ApprovalStep, StepState>,
-      qaErrorPolicy: row.qa_error_policy as QAErrorPolicy,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    };
+  getApprovalByJob(jobId: string): ApprovalState | null {
+    const row = this.db
+      .prepare('SELECT * FROM approvals WHERE job_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1')
+      .get(jobId) as ApprovalRow | undefined;
+    return row ? toApprovalState(row) : null;
   }
 
   listTransitions(approvalId: string, limit = 50): ApprovalTransitionRecord[] {
@@ -660,29 +652,8 @@ export class ApprovalWorkflowService {
   getApprovalHistory(projectId: string): ApprovalState[] {
     const rows = this.db
       .prepare('SELECT * FROM approvals WHERE project_id = ? ORDER BY created_at DESC')
-      .all(projectId) as Array<{
-        id: string;
-        schema_version: string;
-        project_id: string;
-        current_step: string;
-        status: string;
-        steps_json: string;
-        qa_error_policy: string;
-        created_at: string;
-        updated_at: string;
-      }>;
-
-    return rows.map((row) => ({
-      id: row.id,
-      schemaVersion: row.schema_version,
-      projectId: row.project_id,
-      currentStep: row.current_step as ApprovalStep,
-      status: row.status as ApprovalStatus,
-      steps: JSON.parse(row.steps_json) as Record<ApprovalStep, StepState>,
-      qaErrorPolicy: row.qa_error_policy as QAErrorPolicy,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    }));
+      .all(projectId) as unknown as ApprovalRow[];
+    return rows.map(toApprovalState);
   }
 
   canApproveExport(approvalId: string): { canApprove: boolean; reason?: string } {

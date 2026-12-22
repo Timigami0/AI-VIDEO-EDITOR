@@ -82,6 +82,57 @@ describe('interactive editor CLI', () => {
     assert.match(output.join(''), /Review the current QA report with `qa` before signing off with warnings/);
   });
 
+  it('reviews and signs off only the active job\'s approval', async () => {
+    let transcript = '';
+    const calls: unknown[] = [];
+    const steps = Object.fromEntries(
+      ['review_editing_plan', 'select_style', 'inspect_preview', 'provide_feedback', 'request_revisions', 'review_qa_report', 'approve_final_export']
+        .map((step) => [step, { status: 'pending', revisionCount: 0 }]),
+    );
+    const current = { id: 'approval-new', status: 'in_progress', currentStep: 'request_revisions', steps };
+    const fakePlatform = {
+      styleIntelligence: { listProfiles: () => [{ id: 'style-1' }] },
+      resourceManager: { getSystemMode: () => 'SLEEP', jobStateManager: { getJob: () => ({ state: 'AWAITING_APPROVAL' }) } },
+      registry: { listProjectAssets: (_projectId: string, kind: string) => (kind === 'original_video' ? [{ id: 'source-1' }] : []) },
+      appInterface: {
+        submitInstruction: async () => ({ style: { appliedRules: [] }, styleProfile: { id: 'style-1' } }),
+        startEditingJob: async () => ({ job: { id: 'job-new', state: 'AWAITING_APPROVAL' }, dispatch: {}, deduplicated: false }),
+        beginApproval: async (input: { jobId: string }) => {
+          calls.push(['begin', input.jobId]);
+          return current;
+        },
+        // Like the real service: a job's approval only, and none without a job id.
+        getReviewSnapshot: (_projectId: string, jobId?: string) => ({
+          approval: jobId === 'job-new' ? current : null, qaReports: [], previews: [],
+        }),
+        transitionApproval: async (input: { approvalId: string; toStep: string }) => {
+          calls.push(['transition', input.approvalId, input.toStep]);
+          current.currentStep = input.toStep;
+          return { success: true };
+        },
+        signOffExport: async (approvalId: string) => {
+          calls.push(['signoff', approvalId]);
+          return { success: true };
+        },
+      },
+      shutdown: () => {},
+    } as unknown as AILabPlatform;
+    const out = new Writable({
+      write(chunk: Buffer | string, _encoding, callback) {
+        transcript += chunk.toString();
+        callback();
+      },
+    });
+    const input = Readable.from(['project sample\n', 'approval\n', 'next\n', 'signoff\n', 'edit slow cuts\n', 'approval\n', 'next\n', 'signoff\n', 'exit\n']);
+
+    await runInteractiveEditor(fakePlatform, { input, output: out });
+
+    // Before any job is active nothing is shown, advanced or signed off.
+    assert.match(transcript, /No approval workflow exists for the active job/);
+    assert.match(transcript, /Approval approval-new: in_progress/);
+    assert.deepEqual(calls, [['begin', 'job-new'], ['transition', 'approval-new', 'review_qa_report'], ['signoff', 'approval-new']]);
+  });
+
   it('edits only the most recently loaded video of the active project', async (t) => {
     const directory = await fs.mkdtemp(join(tmpdir(), 'ai-lab-cli-'));
     t.after(() => fs.rm(directory, { recursive: true, force: true }));

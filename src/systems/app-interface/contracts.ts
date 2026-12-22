@@ -56,8 +56,9 @@ export interface AppInterfacePorts {
   readAssetContent(assetId: string): Promise<Buffer>;
   registerAsset(input: RegisterAssetInput): Promise<AssetRecord>;
   listQAReports(projectId: string, limit?: number): QualityReport[];
-  getApprovalByProject(projectId: string): ApprovalState | null;
-  initiateApproval(input: { projectId: string; actor: string; qaErrorPolicy?: QAErrorPolicy }): Promise<ApprovalState>;
+  getApproval(approvalId: string): ApprovalState | null;
+  getApprovalByJob(jobId: string): ApprovalState | null;
+  initiateApproval(input: { projectId: string; jobId: string; actor: string; qaErrorPolicy?: QAErrorPolicy }): Promise<ApprovalState>;
   transition(input: { approvalId: string; toStep: ApprovalStep; actor: string; comment?: string }): Promise<TransitionResult>;
   finalizeExport(approvalId: string, actor: string, options?: { allowQAWarnings?: boolean }): Promise<TransitionResult>;
   getJob(jobId: string): JobRecord;
