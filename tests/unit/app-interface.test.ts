@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, it } from 'node:test';
+import { describe, it, type TestContext } from 'node:test';
+import { promisify } from 'node:util';
 import { createAILabPlatform } from '../../src/index.ts';
 import { AppInterfaceService } from '../../src/systems/app-interface/index.ts';
 import type { AppInterfacePorts } from '../../src/systems/app-interface/index.ts';
@@ -10,6 +13,83 @@ import type { ApprovalState } from '../../src/systems/approval-workflow/index.ts
 import type { JobRecord, DispatchOutcome } from '../../src/systems/resource-manager/index.ts';
 import type { StyleProfile } from '../../src/systems/style-intelligence/index.ts';
 import { APPROVAL_STEPS } from '../../src/systems/approval-workflow/index.ts';
+import { SimulatedWorkerAdapter } from '../../src/systems/cloud-workers/index.ts';
+import type { AssetRecord } from '../../src/systems/registry/index.ts';
+
+const run = promisify(execFile);
+const sha256 = (data: Buffer): string => createHash('sha256').update(data).digest('hex');
+const PREVIEW_BYTES = Buffer.from('rendered preview of this job');
+
+/** The one preview the fake job produced. */
+const harnessPreview = {
+  id: 'preview-1',
+  projectId: 'project-1',
+  kind: 'preview_video',
+  storageRef: 'PREVIEWS/project-1/v1_job-1.mp4',
+  mimeType: 'video/mp4',
+  contentHash: sha256(PREVIEW_BYTES),
+} as AssetRecord;
+
+/** A real platform whose worker produces the given previews from the render stage (no FFmpeg). */
+async function exportFixture(t: TestContext, previews: Buffer[] = [PREVIEW_BYTES]) {
+  const dataDir = await mkdtemp(join(tmpdir(), 'app-interface-export-'));
+  const platform = createAILabPlatform({
+    envMap: { AI_LAB_ENV: 'test', AI_LAB_LOG_LEVEL: 'error', AI_LAB_DB_PATH: ':memory:', AI_LAB_DATA_DIR: dataDir, AI_LAB_ASSET_ROOT: join(dataDir, 'assets') },
+    includeSimulatedProviders: false,
+    logSink: () => {},
+  });
+  t.after(async () => {
+    platform.shutdown();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  let remaining = [...previews];
+  platform.resourceManager.registerWorkerAdapter(new SimulatedWorkerAdapter({
+    stageHandler: async (stageName) => {
+      const content = stageName === 'apply_style' ? undefined : remaining.shift();
+      return content
+        ? { producedAsset: { kind: 'preview_video', fileName: `${stageName}.mp4`, mimeType: 'video/mp4', content } }
+        : {};
+    },
+  }));
+  const projectId = 'export-project';
+  const source = await platform.registry.registerAsset({
+    projectId, kind: 'original_video', fileName: 'source.mp4', mimeType: 'video/mp4', content: Buffer.from('source'),
+  });
+  const { job } = await platform.appInterface.startEditingJob({
+    projectId,
+    actor: 'editor',
+    styleProfileId: 'style-talking-head-yellow-highlight',
+    sourceAssetIds: [source.id],
+    instruction: 'Make cuts slower',
+    idempotencyKey: 'export-project-edit-1',
+  });
+  assert.equal(job.state, 'AWAITING_APPROVAL');
+  const qa = await platform.qualityAssurance.runQualityAssurance({ projectId, targetAssetId: source.id });
+  assert.equal(qa.overallSeverity, 'pass');
+
+  const reviewedApproval = async () => {
+    const approval = await platform.appInterface.beginApproval({ projectId, actor: 'editor' });
+    for (const toStep of APPROVAL_STEPS.slice(1, 6)) {
+      assert.ok((await platform.appInterface.transitionApproval({ approvalId: approval.id, toStep, actor: 'editor' })).success);
+    }
+    return platform.approvals.getApproval(approval.id)!;
+  };
+  const jobPreviews = () => platform.resourceManager.jobStateManager.getJob(job.id).stages
+    .flatMap((stage) => stage.outputAssetIds)
+    .map((id) => platform.registry.getAssetById(id));
+  return {
+    platform,
+    projectId,
+    jobId: job.id,
+    qaId: qa.id,
+    assetRoot: join(dataDir, 'assets'),
+    reviewedApproval,
+    jobPreviews,
+    jobState: () => platform.resourceManager.jobStateManager.getJob(job.id).state,
+    exports: () => platform.registry.listProjectAssets(projectId, 'final_export'),
+    exportFiles: async () => readdir(join(dataDir, 'assets', 'APPLICATIONS/VIDEO-EDITOR/EXPORTS', projectId)).catch(() => []),
+  };
+}
 
 function harness() {
   const calls: Record<string, unknown> = {};
@@ -53,7 +133,18 @@ function harness() {
     },
     getJob(jobId) {
       calls.getJob = jobId;
-      return { id: jobId, projectId: 'project-1', state: 'AWAITING_APPROVAL' } as JobRecord;
+      return {
+        id: jobId,
+        projectId: 'project-1',
+        state: 'AWAITING_APPROVAL',
+        stages: [{ stageName: 'render_preview', outputAssetIds: [harnessPreview.id] }],
+      } as unknown as JobRecord;
+    },
+    getAsset: () => harnessPreview,
+    readAssetContent: async () => PREVIEW_BYTES,
+    async registerAsset(input) {
+      calls.export = input;
+      return { id: 'export-1' } as AssetRecord;
     },
     completeApprovedJob(jobId) {
       calls.completeJob = jobId;
@@ -155,7 +246,16 @@ describe('Application Interface System 11', () => {
   it('connects the real gateway, QA, approval, registry, Resource Manager, and CostGuard systems offline', async () => {
     const dataDir = await mkdtemp(join(tmpdir(), 'app-interface-system11-'));
     let platform: ReturnType<typeof createAILabPlatform> | undefined;
+    const previousCwd = process.cwd();
     try {
+      // The renderer writes to ./outputs, so run from the temporary directory.
+      process.chdir(dataDir);
+      const clip = join(dataDir, 'clip.mp4');
+      await run('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error',
+        '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=15:duration=1',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clip,
+      ]);
       platform = createAILabPlatform({
         envMap: {
           AI_LAB_ENV: 'test',
@@ -170,12 +270,13 @@ describe('Application Interface System 11', () => {
         includeSimulatedProviders: true,
         logSink: () => {},
       });
+      platform.simulatedWorker!.enableFFmpegRendering();
       const source = await platform.registry.registerAsset({
         projectId: 'integrated-project',
         kind: 'original_video',
         fileName: 'source.mp4',
         mimeType: 'video/mp4',
-        content: Buffer.from('simulated source video'),
+        content: await readFile(clip),
       });
       const preview = await platform.registry.registerAsset({
         projectId: 'integrated-project',
@@ -261,10 +362,143 @@ describe('Application Interface System 11', () => {
       assert.equal(signOff.approval?.status, 'completed');
       assert.equal(platform.resourceManager.jobStateManager.getJob(started.job.id).state, 'COMPLETED');
       assert.equal(platform.resourceManager.getSystemMode(), 'SLEEP');
+      const rendered = await readFile(join(dataDir, 'outputs', `${started.job.id}.mp4`));
+      assert.deepEqual(await platform.registry.readAssetContent(signOff.exportAsset!.id), rendered);
     } finally {
+      process.chdir(previousCwd);
       platform?.shutdown();
       await rm(dataDir, { recursive: true, force: true });
     }
+  });
+
+  it('exports a byte copy of this job\'s preview only after explicit sign-off', async (t) => {
+    const f = await exportFixture(t);
+    const [preview] = f.jobPreviews();
+    // A newer preview in the same project that this job did not produce.
+    await f.platform.registry.registerAsset({
+      projectId: f.projectId, kind: 'preview_video', fileName: 'other.mp4', mimeType: 'video/mp4', content: Buffer.from('another job'),
+    });
+    const approval = await f.reviewedApproval();
+    assert.deepEqual(f.exports(), []);
+
+    const result = await f.platform.appInterface.signOffExport(approval.id, 'reviewer', f.jobId);
+
+    assert.ok(result.success, result.error);
+    assert.equal(f.exports().length, 1);
+    assert.deepEqual(result.exportAsset, f.exports()[0]);
+    assert.equal(result.exportAsset?.parentAssetId, preview!.id);
+    assert.equal(result.exportAsset?.contentHash, preview!.contentHash);
+    assert.deepEqual(await f.platform.registry.readAssetContent(result.exportAsset!.id), PREVIEW_BYTES);
+    assert.equal(f.jobState(), 'COMPLETED');
+  });
+
+  it('creates no export when sign-off is refused', async (t) => {
+    const f = await exportFixture(t);
+    const early = await f.platform.appInterface.beginApproval({ projectId: f.projectId, actor: 'editor' });
+    const refuse = async (approvalId: string, jobId = f.jobId) => {
+      const result = await f.platform.appInterface.signOffExport(approvalId, 'reviewer', jobId);
+      assert.equal(result.success, false);
+      assert.equal(result.exportAsset, undefined);
+      assert.deepEqual(f.exports(), []);
+      assert.deepEqual(await f.exportFiles(), []);
+    };
+    await refuse(early.id); // approval not yet at review_qa_report
+    const approval = await f.reviewedApproval();
+    const setQA = (severity: string, errors: number, warnings: number) => f.platform.db
+      .prepare('UPDATE quality_reports SET overall_severity = ?, summary_json = ? WHERE id = ?')
+      .run(severity, JSON.stringify({ errors, warnings, passed: 5 }), f.qaId);
+    setQA('error', 1, 0);
+    await refuse(approval.id);
+    setQA('warning', 0, 2);
+    await refuse(approval.id); // warnings not reviewed
+    setQA('pass', 0, 0);
+    await refuse('approval-of-something-else');
+    assert.equal(f.jobState(), 'AWAITING_APPROVAL');
+    f.platform.resourceManager.jobStateManager.transition(f.jobId, 'CANCELLED');
+    await refuse(approval.id);
+  });
+
+  const unusable: Array<{ name: string; previews?: Buffer[]; damage?: (path: string) => Promise<void>; recordedHash?: string }> = [
+    { name: 'no rendered preview', previews: [] },
+    // The recorded hash matches the empty file, so only the emptiness check can refuse it.
+    { name: 'an empty preview', damage: (path) => writeFile(path, ''), recordedHash: sha256(Buffer.alloc(0)) },
+    { name: 'two previews', previews: [PREVIEW_BYTES, Buffer.from('second')] },
+    { name: 'a missing preview file', damage: (path) => rm(path) },
+    { name: 'a preview that does not match its hash', damage: (path) => writeFile(path, 'tampered') },
+  ];
+  for (const { name, previews, damage, recordedHash } of unusable) {
+    it(`refuses sign-off before finalising approval when the job has ${name}`, async (t) => {
+      const f = await exportFixture(t, previews);
+      const approval = await f.reviewedApproval();
+      if (damage) await damage(join(f.assetRoot, f.jobPreviews()[0]!.storageRef));
+      if (recordedHash) {
+        f.platform.db.prepare('UPDATE assets SET content_hash = ? WHERE id = ?').run(recordedHash, f.jobPreviews()[0]!.id);
+      }
+
+      const result = await f.platform.appInterface.signOffExport(approval.id, 'reviewer', f.jobId);
+
+      assert.equal(result.success, false);
+      assert.match(result.error ?? '', /preview/i);
+      assert.deepEqual(f.platform.approvals.getApproval(approval.id), approval);
+      assert.equal(f.jobState(), 'AWAITING_APPROVAL');
+      assert.deepEqual(f.exports(), []);
+    });
+  }
+
+  it('reports a failed export write, keeps the job open, and needs a fresh approval to retry', async (t) => {
+    const f = await exportFixture(t);
+    const first = await f.reviewedApproval();
+    const put = f.platform.storage.put.bind(f.platform.storage);
+    // Fails after bytes reach disk, as a partial write would.
+    f.platform.storage.put = async (key, data) => {
+      await put(key, data);
+      throw new Error('disk full');
+    };
+
+    const failed = await f.platform.appInterface.signOffExport(first.id, 'reviewer', f.jobId);
+
+    assert.equal(failed.success, false);
+    assert.match(failed.error ?? '', /disk full/);
+    assert.equal(failed.exportAsset, undefined);
+    assert.equal(f.jobState(), 'AWAITING_APPROVAL');
+    assert.deepEqual(f.exports(), []);
+    assert.deepEqual(await f.exportFiles(), []);
+    // The approval was already finalised and cannot be reused.
+    assert.equal(f.platform.approvals.getApproval(first.id)?.status, 'completed');
+    f.platform.storage.put = put;
+    assert.equal((await f.platform.appInterface.signOffExport(first.id, 'reviewer', f.jobId)).success, false);
+    assert.deepEqual(f.exports(), []);
+
+    const second = await f.reviewedApproval();
+    assert.notEqual(second.id, first.id);
+    const retried = await f.platform.appInterface.signOffExport(second.id, 'reviewer', f.jobId);
+    assert.ok(retried.success, retried.error);
+    assert.equal(f.exports().length, 1);
+    assert.equal(f.jobState(), 'COMPLETED');
+  });
+
+  it('leaves no export file behind when the export cannot be recorded', async (t) => {
+    const f = await exportFixture(t);
+    const approval = await f.reviewedApproval();
+    f.platform.db.exec(`CREATE TRIGGER reject_export BEFORE INSERT ON assets WHEN NEW.kind = 'final_export'
+      BEGIN SELECT RAISE(ABORT, 'registry unavailable'); END`);
+
+    const result = await f.platform.appInterface.signOffExport(approval.id, 'reviewer', f.jobId);
+
+    assert.equal(result.success, false);
+    assert.equal(f.jobState(), 'AWAITING_APPROVAL');
+    assert.deepEqual(await f.exportFiles(), []);
+  });
+
+  it('refuses to overwrite an existing export file', async (t) => {
+    const f = await exportFixture(t);
+    const input = {
+      projectId: f.projectId, kind: 'final_export' as const, fileName: 'out.mp4', mimeType: 'video/mp4',
+      storageRef: 'APPLICATIONS/VIDEO-EDITOR/EXPORTS/fixed.mp4',
+    };
+    await f.platform.registry.registerAsset({ ...input, content: Buffer.from('first') });
+    await assert.rejects(f.platform.registry.registerAsset({ ...input, content: Buffer.from('second') }), /overwrite/);
+    assert.equal(await readFile(join(f.assetRoot, input.storageRef), 'utf8'), 'first');
   });
 
   it('submits and dispatches an editing job in approval-required, zero-token mode', async () => {

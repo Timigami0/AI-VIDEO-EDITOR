@@ -1,10 +1,13 @@
+import { createHash } from 'node:crypto';
+import { extname } from 'node:path';
 import type { ApprovalState, ApprovalStep, QAErrorPolicy, TransitionResult } from '../approval-workflow/index.ts';
 import type { ApprovalWorkflowService } from '../approval-workflow/index.ts';
-import type { AssetAndModelRegistry } from '../registry/index.ts';
+import type { AssetAndModelRegistry, AssetRecord } from '../registry/index.ts';
 import type { QualityAssuranceService } from '../quality-assurance/index.ts';
 import type { ResourceManager } from '../resource-manager/index.ts';
 import type { EditingStyleService } from '../style-intelligence/index.ts';
-import type { AppInterfacePorts, EditingInstructionInput, EditingInstructionResult, ReviewSnapshot, StartEditingJobInput, StartEditingJobResult } from './contracts.ts';
+import type { JobRecord } from '../resource-manager/index.ts';
+import type { AppInterfacePorts, EditingInstructionInput, EditingInstructionResult, ReviewSnapshot, SignOffResult, StartEditingJobInput, StartEditingJobResult } from './contracts.ts';
 
 /** System 11 application facade. Existing systems remain responsible for policy and persistence. */
 export class AppInterfaceService {
@@ -47,7 +50,7 @@ export class AppInterfaceService {
     return this.ports.transition(input);
   }
 
-  async signOffExport(approvalId: string, actor: string, jobId: string, options?: { allowQAWarnings?: boolean }): Promise<TransitionResult> {
+  async signOffExport(approvalId: string, actor: string, jobId: string, options?: { allowQAWarnings?: boolean }): Promise<SignOffResult> {
     const job = this.ports.getJob(jobId);
     if (job.state !== 'AWAITING_APPROVAL') {
       return { success: false, error: `Job is not awaiting approval: ${job.id} (${job.state})` };
@@ -56,10 +59,51 @@ export class AppInterfaceService {
     if (!approval || approval.id !== approvalId) {
       return { success: false, error: `Approval ${approvalId} does not match job ${job.id}` };
     }
+    // Verified before the approval is finalised, so a job with nothing to export stays reviewable.
+    let preview: { asset: AssetRecord; content: Buffer };
+    try {
+      preview = await this.readJobPreview(job);
+    } catch (error) {
+      return { success: false, error: `No usable preview for job ${job.id}: ${errorMessage(error)}` };
+    }
     const approvalResult = await this.ports.finalizeExport(approvalId, actor, options);
     if (!approvalResult.success) return approvalResult;
+    let exportAsset: AssetRecord;
+    try {
+      exportAsset = await this.ports.registerAsset({
+        projectId: job.projectId,
+        kind: 'final_export',
+        fileName: `${job.id}${extname(preview.asset.storageRef)}`,
+        mimeType: preview.asset.mimeType,
+        content: preview.content,
+        parentAssetId: preview.asset.id,
+        metadata: { jobId: job.id, approvalId, approvedBy: actor },
+      });
+    } catch (error) {
+      return {
+        success: false,
+        error: `Export was not written: ${errorMessage(error)}. Job ${job.id} is still awaiting approval; `
+          + `approval ${approvalId} is used up, so a new approval and sign-off are needed`,
+      };
+    }
     this.ports.completeApprovedJob(jobId);
-    return approvalResult;
+    return { ...approvalResult, exportAsset };
+  }
+
+  /** Returns the single preview produced by this job's stages, with its bytes checked against the recorded hash. */
+  private async readJobPreview(job: JobRecord): Promise<{ asset: AssetRecord; content: Buffer }> {
+    const previews = job.stages
+      .flatMap((stage) => stage.outputAssetIds)
+      .map((id) => this.ports.getAsset(id))
+      .filter((asset) => asset.kind === 'preview_video' && asset.projectId === job.projectId);
+    const [asset] = previews;
+    if (!asset || previews.length > 1) throw new Error(`expected one rendered preview, found ${previews.length}`);
+    const content = await this.ports.readAssetContent(asset.id);
+    if (content.byteLength === 0) throw new Error('the preview file is empty');
+    if (createHash('sha256').update(content).digest('hex') !== asset.contentHash) {
+      throw new Error('the preview file does not match its recorded hash');
+    }
+    return { asset, content };
   }
 
   async startEditingJob(input: StartEditingJobInput): Promise<StartEditingJobResult> {
@@ -86,6 +130,10 @@ export class AppInterfaceService {
   }
 }
 
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 export function createAppInterfacePorts(deps: {
   styleIntelligence: EditingStyleService;
   approvals: ApprovalWorkflowService;
@@ -97,6 +145,9 @@ export function createAppInterfacePorts(deps: {
     translateInstruction: (input) => deps.styleIntelligence.translateNaturalLanguage(input),
     getStyleProfile: (id) => deps.styleIntelligence.getProfile(id),
     listProjectAssets: (projectId, kind) => deps.registry.listProjectAssets(projectId, kind),
+    getAsset: (assetId) => deps.registry.getAssetById(assetId),
+    readAssetContent: (assetId) => deps.registry.readAssetContent(assetId),
+    registerAsset: (input) => deps.registry.registerAsset(input),
     listQAReports: (projectId, limit) => limit === undefined
       ? deps.qualityAssurance.listReports(projectId)
       : deps.qualityAssurance.listReports(projectId, limit),
