@@ -50,7 +50,7 @@ describe('interactive editor CLI', () => {
         jobStateManager: { getJob: () => ({ state: 'RUNNING' }) },
       },
       registry: {
-        listProjectAssets: (_projectId: string, kind: string) => [{ id: kind === 'original_video' ? 'source-1' : 'preview-1' }],
+        listProjectAssets: (_projectId: string, kind: string) => [{ id: kind === 'original_video' ? 'source-1' : 'preview-1', metadata: { jobId: 'job-1' } }],
       },
       appInterface: {
         submitInstruction: async () => ({ style: { appliedRules: [] }, styleProfile: { id: 'style-1' } }),
@@ -131,6 +131,61 @@ describe('interactive editor CLI', () => {
     assert.match(transcript, /No approval workflow exists for the active job/);
     assert.match(transcript, /Approval approval-new: in_progress/);
     assert.deepEqual(calls, [['begin', 'job-new'], ['transition', 'approval-new', 'review_qa_report'], ['signoff', 'approval-new']]);
+  });
+
+  it("runs, shows and signs off only the active job's QA", async () => {
+    let transcript = '';
+    const targets: string[] = [];
+    const signoffOptions: unknown[] = [];
+    const report = (id: string, warnings: number) => ({
+      id, overallSeverity: warnings ? 'warning' : 'pass', summary: { errors: 0, warnings, passed: 8 }, checks: [],
+    });
+    const own = report('qa-own', 2);
+    const other = report('qa-other-job', 0);
+    const approval = { id: 'approval-1', currentStep: 'review_qa_report' };
+    const fakePlatform = {
+      styleIntelligence: { listProfiles: () => [{ id: 'style-1' }] },
+      resourceManager: { getSystemMode: () => 'SLEEP' },
+      registry: {
+        // Another job's preview is the project's last one.
+        listProjectAssets: (_projectId: string, kind: string) => (kind === 'original_video'
+          ? [{ id: 'source-1' }]
+          : [{ id: 'preview-own', metadata: { jobId: 'job-1' } }, { id: 'preview-other', metadata: { jobId: 'job-0' } }]),
+      },
+      appInterface: {
+        submitInstruction: async () => ({ style: { appliedRules: [] }, styleProfile: { id: 'style-1' } }),
+        startEditingJob: async () => ({ job: { id: 'job-1', state: 'AWAITING_APPROVAL' }, dispatch: {}, deduplicated: false }),
+        beginApproval: async () => approval,
+        getReviewSnapshot: (_projectId: string, jobId?: string) => ({
+          approval: jobId ? approval : null, qaReports: jobId === 'job-1' ? [own] : [other, own], previews: [],
+        }),
+        signOffExport: async (_approvalId: string, _actor: string, _jobId: string, options?: unknown) => {
+          signoffOptions.push(options);
+          return { success: true };
+        },
+      },
+      qualityAssurance: {
+        runQualityAssurance: async (input: { targetAssetId: string }) => {
+          targets.push(input.targetAssetId);
+          return own;
+        },
+      },
+      shutdown: () => {},
+    } as unknown as AILabPlatform;
+    const out = new Writable({
+      write(chunk: Buffer | string, _encoding, callback) {
+        transcript += chunk.toString();
+        callback();
+      },
+    });
+    const input = Readable.from(['project sample\n', 'edit slow cuts\n', 'qa\n', 'signoff\n', 'exit\n']);
+
+    await runInteractiveEditor(fakePlatform, { input, output: out });
+
+    assert.deepEqual(targets, ['preview-own']);
+    assert.match(transcript, /QA qa-own:/);
+    assert.doesNotMatch(transcript, /qa-other-job/);
+    assert.deepEqual(signoffOptions, [{ allowQAWarnings: true }]);
   });
 
   it('edits only the most recently loaded video of the active project', async (t) => {

@@ -474,10 +474,20 @@ export class ApprovalWorkflowService {
       summary_json: string;
     }> = [];
 
+    // A job's approval counts only QA of that job's own preview; only unbound approvals see the whole project.
+    const qaJobId = approval.jobId ?? null;
+
     try {
       qaReports = this.db
-        .prepare(`SELECT id, overall_severity, summary_json FROM quality_reports WHERE project_id = ? ORDER BY created_at DESC LIMIT 1`)
-        .all(approval.projectId) as Array<{
+        .prepare(
+          `SELECT id, overall_severity, summary_json FROM quality_reports AS report
+           WHERE project_id = ?1 AND (?2 IS NULL OR EXISTS (
+             SELECT 1 FROM assets WHERE assets.id = report.target_asset_id AND assets.project_id = report.project_id
+               AND assets.kind = 'preview_video' AND json_extract(assets.metadata_json, '$.jobId') = ?2
+           ))
+           ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+        )
+        .all(approval.projectId, qaJobId) as Array<{
           id: string;
           overall_severity: string;
           summary_json: string;
@@ -497,7 +507,7 @@ export class ApprovalWorkflowService {
         canProceed: qaErrorPolicy === 'ignore',
       };
       if (qaErrorPolicy !== 'ignore') {
-        result.reason = 'No QA report found for project';
+        result.reason = qaJobId === null ? 'No QA report found for project' : `No QA report found for job ${qaJobId}`;
         result.overallSeverity = 'error';
       }
       return result;
@@ -509,7 +519,7 @@ export class ApprovalWorkflowService {
         canProceed: qaErrorPolicy === 'ignore',
       };
       if (qaErrorPolicy !== 'ignore') {
-        result.reason = 'No QA report found for project';
+        result.reason = qaJobId === null ? 'No QA report found for project' : `No QA report found for job ${qaJobId}`;
         result.overallSeverity = 'error';
       }
       return result;

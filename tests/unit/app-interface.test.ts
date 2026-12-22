@@ -31,7 +31,7 @@ const harnessPreview = {
 } as AssetRecord;
 
 /** A real platform whose worker produces the given previews from the render stage (no FFmpeg). */
-async function exportFixture(t: TestContext, previews: Buffer[] = [PREVIEW_BYTES]) {
+async function exportFixture(t: TestContext, previews: Array<Buffer | undefined> = [PREVIEW_BYTES]) {
   const dataDir = await mkdtemp(join(tmpdir(), 'app-interface-export-'));
   const platform = createAILabPlatform({
     envMap: { AI_LAB_ENV: 'test', AI_LAB_LOG_LEVEL: 'error', AI_LAB_DB_PATH: ':memory:', AI_LAB_DATA_DIR: dataDir, AI_LAB_ASSET_ROOT: join(dataDir, 'assets') },
@@ -64,7 +64,10 @@ async function exportFixture(t: TestContext, previews: Buffer[] = [PREVIEW_BYTES
     idempotencyKey: 'export-project-edit-1',
   });
   assert.equal(job.state, 'AWAITING_APPROVAL');
-  const qa = await platform.qualityAssurance.runQualityAssurance({ projectId, targetAssetId: source.id });
+  // QA of the job's own preview; a job without one gets a source report, which must not count for it.
+  const ownPreview = platform.registry.listProjectAssets(projectId, 'preview_video')
+    .find((asset) => asset.metadata.jobId === job.id);
+  const qa = await platform.qualityAssurance.runQualityAssurance({ projectId, targetAssetId: (ownPreview ?? source).id });
   assert.equal(qa.overallSeverity, 'pass');
 
   const reviewedApproval = async () => {
@@ -315,7 +318,8 @@ describe('Application Interface System 11', () => {
       assert.equal(started.dispatch.selection?.selected?.descriptor.costTier, 'free');
       assert.equal(platform.resourceManager.getSystemMode(), 'SLEEP');
 
-      const output = platform.registry.listProjectAssets('integrated-project', 'intermediate_render')[0];
+      const output = platform.registry.listProjectAssets('integrated-project', 'preview_video')
+        .find((asset) => asset.metadata.jobId === started.job.id);
       assert.ok(output);
       const qa = await platform.qualityAssurance.runQualityAssurance({
         projectId: 'integrated-project',
@@ -480,6 +484,45 @@ describe('Application Interface System 11', () => {
     assert.equal(f.platform.appInterface.getReviewSnapshot(f.projectId, f.jobId).approval?.id, abandoned.id);
     assert.equal(f.platform.appInterface.getReviewSnapshot(f.projectId).approval, null);
     assert.equal(f.platform.appInterface.getReviewSnapshot('another-project', job.id).approval, null);
+  });
+
+  it('gates and reviews each job on the QA report of its own preview only', async (t) => {
+    // One preview per job: each job's second producing stage yields nothing.
+    const f = await exportFixture(t, [PREVIEW_BYTES, undefined, PREVIEW_BYTES]);
+    const [source] = f.platform.registry.listProjectAssets(f.projectId, 'original_video');
+    const { job } = await f.platform.appInterface.startEditingJob({
+      projectId: f.projectId,
+      actor: 'editor',
+      styleProfileId: 'style-talking-head-yellow-highlight',
+      sourceAssetIds: [source!.id],
+      instruction: 'Make cuts faster',
+      idempotencyKey: 'export-project-edit-2',
+    });
+    const other = f.platform.registry.listProjectAssets(f.projectId, 'preview_video')
+      .find((asset) => asset.metadata.jobId === job.id)!;
+    const otherQA = await f.platform.qualityAssurance.runQualityAssurance({ projectId: f.projectId, targetAssetId: other.id });
+    const setQA = (id: string, errors: number, createdAt: string) => f.platform.db
+      .prepare('UPDATE quality_reports SET overall_severity = ?, summary_json = ?, created_at = ? WHERE id = ?')
+      .run(errors > 0 ? 'error' : 'pass', JSON.stringify({ errors, warnings: 0, passed: 5 }), createdAt, id);
+    const approval = await f.reviewedApproval();
+    const ids = (jobId?: string) => f.platform.appInterface.getReviewSnapshot(f.projectId, jobId).qaReports.map((report) => report.id);
+
+    // This job has errors; the other job's clean report is newer.
+    setQA(f.qaId, 1, '2030-01-01T00:00:00.000Z');
+    setQA(otherQA.id, 0, '2030-01-02T00:00:00.000Z');
+    assert.deepEqual(ids(f.jobId), [f.qaId]);
+    assert.deepEqual(ids(job.id), [otherQA.id]);
+    assert.deepEqual(ids(), [otherQA.id, f.qaId]);
+    const refused = await f.platform.appInterface.signOffExport(approval.id, 'reviewer', f.jobId);
+    assert.equal(refused.success, false);
+    assert.match(refused.error ?? '', /QA report has 1 error/);
+    assert.deepEqual(f.exports(), []);
+
+    // This job is clean; the other job's newer report has errors.
+    setQA(f.qaId, 0, '2030-01-01T00:00:00.000Z');
+    setQA(otherQA.id, 1, '2030-01-02T00:00:00.000Z');
+    const result = await f.platform.appInterface.signOffExport(approval.id, 'reviewer', f.jobId);
+    assert.ok(result.success, result.error);
   });
 
   it('refuses to sign off an approval that has no job id', async (t) => {

@@ -29,7 +29,7 @@ function showHelp(write: (line: string) => void): void {
   write('  load <video-path>        Register a local video in the active project (or create one)');
   write('  edit <instruction>       Apply a natural-language instruction and queue a preview job');
   write('  preview                  List preview assets for the active project');
-  write('  qa                       Inspect the latest System 9 QA report');
+  write('  qa                       Inspect the active job\'s latest System 9 QA report');
   write('  approval                 Show all seven System 10 approval steps');
   write('  next                     Advance one human review step');
   write('  signoff                  Explicitly approve the export and complete its job');
@@ -171,8 +171,9 @@ export async function runInteractiveEditor(
             continue;
           }
           qaReviewedReportId = undefined;
-          const previewAssets = platform.registry.listProjectAssets(projectId, 'preview_video');
-          const qaAssetId = previewAssets.at(-1)?.id;
+          const qaAssetId = platform.registry.listProjectAssets(projectId, 'preview_video')
+            .filter((asset) => asset.metadata.jobId === activeJobId)
+            .at(-1)?.id;
           if (qaAssetId) {
             const report = await platform.qualityAssurance.runQualityAssurance({ projectId, targetAssetId: qaAssetId });
             write(`System 9 report ${report.id}: ${report.overallSeverity} (${report.summary.errors} errors, ${report.summary.warnings} warnings).`);
@@ -194,10 +195,10 @@ export async function runInteractiveEditor(
             write('Set or load a project first.');
             continue;
           }
-          const reports = platform.appInterface.getReviewSnapshot(projectId).qaReports;
+          const reports = platform.appInterface.getReviewSnapshot(projectId, activeJobId).qaReports;
           const latest = reports[0];
           if (!latest) {
-            write('No QA report exists for this project yet.');
+            write(`No QA report exists for ${activeJobId ? 'the active job' : 'this project'} yet.`);
             continue;
           }
           write(`QA ${latest.id}: ${latest.overallSeverity} — ${latest.summary.errors} errors, ${latest.summary.warnings} warnings, ${latest.summary.passed} passed.`);
@@ -251,7 +252,7 @@ export async function runInteractiveEditor(
             write('Complete the human approval steps through review_qa_report before sign-off.');
             continue;
           }
-          const latestReport = platform.appInterface.getReviewSnapshot(projectId).qaReports[0];
+          const latestReport = platform.appInterface.getReviewSnapshot(projectId, activeJobId).qaReports[0];
           const reviewedWarnings = latestReport !== undefined
             && latestReport.id === qaReviewedReportId
             && latestReport.summary.errors === 0

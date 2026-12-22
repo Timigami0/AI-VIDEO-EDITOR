@@ -31,14 +31,22 @@ export class AppInterfaceService {
     };
   }
 
-  /** The snapshot's approval is the given job's own; without a job there is none. */
+  /**
+   * With a job, the approval and QA reports are that job's own. Without one there is no approval
+   * and the QA reports are the whole project's.
+   */
   getReviewSnapshot(projectId: string, jobId?: string): ReviewSnapshot {
     const approval = jobId ? this.ports.getApprovalByJob(jobId) : null;
+    const previews = this.ports.listProjectAssets(projectId, 'preview_video');
+    const ownPreviewIds = new Set(previews.filter((asset) => asset.metadata.jobId === jobId).map((asset) => asset.id));
     return {
       projectId,
       approval: approval?.projectId === projectId ? approval : null,
-      previews: this.ports.listProjectAssets(projectId, 'preview_video'),
-      qaReports: this.ports.listQAReports(projectId),
+      previews,
+      // No limit for a job, so newer reports of other jobs cannot push its own out of the list.
+      qaReports: jobId
+        ? this.ports.listQAReports(projectId, Number.MAX_SAFE_INTEGER).filter((report) => ownPreviewIds.has(report.targetAssetId))
+        : this.ports.listQAReports(projectId),
     };
   }
 
