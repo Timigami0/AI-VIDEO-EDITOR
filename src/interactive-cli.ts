@@ -142,8 +142,9 @@ export async function runInteractiveEditor(
             write('Sign off or finish reviewing the current job before starting another edit.');
             continue;
           }
-          const sources = platform.registry.listProjectAssets(projectId, 'original_video');
-          if (sources.length === 0) {
+          // Originals are listed oldest version first, so the last one is the most recently loaded.
+          const source = platform.registry.listProjectAssets(projectId, 'original_video').at(-1);
+          if (!source) {
             write('Load a local video into this project before editing.');
             continue;
           }
@@ -159,7 +160,7 @@ export async function runInteractiveEditor(
             projectId,
             actor: 'interactive-user',
             styleProfileId,
-            sourceAssetIds: sources.map((asset) => asset.id),
+            sourceAssetIds: [source.id],
             instruction,
             idempotencyKey: `${projectId}-${randomUUID()}`,
           });

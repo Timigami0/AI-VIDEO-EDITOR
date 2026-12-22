@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { promises as fs } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { describe, it } from 'node:test';
 import type { AILabPlatform } from '../../src/index.ts';
@@ -77,5 +80,54 @@ describe('interactive editor CLI', () => {
     assert.equal(signoffOptions[0], undefined);
     assert.deepEqual(signoffOptions[1], { allowQAWarnings: true });
     assert.match(output.join(''), /Review the current QA report with `qa` before signing off with warnings/);
+  });
+
+  it('edits only the most recently loaded video of the active project', async (t) => {
+    const directory = await fs.mkdtemp(join(tmpdir(), 'ai-lab-cli-'));
+    t.after(() => fs.rm(directory, { recursive: true, force: true }));
+    const firstPath = join(directory, 'first.mp4');
+    const secondPath = join(directory, 'second.mp4');
+    await fs.writeFile(firstPath, 'first');
+    await fs.writeFile(secondPath, 'second');
+
+    const originals: Array<{ id: string; sizeBytes: number }> = [];
+    const jobSources: string[][] = [];
+    const fakePlatform = {
+      styleIntelligence: { listProfiles: () => [{ id: 'style-1' }] },
+      resourceManager: { getSystemMode: () => 'SLEEP' },
+      registry: {
+        // Mirrors the real registry: assets are listed oldest version first.
+        registerAsset: async (asset: { fileName: string; content: Buffer }) => {
+          const record = { id: asset.fileName, sizeBytes: asset.content.length };
+          originals.push(record);
+          return record;
+        },
+        listProjectAssets: () => originals,
+      },
+      appInterface: {
+        submitInstruction: async () => ({ style: { appliedRules: [] }, styleProfile: { id: 'style-1' } }),
+        startEditingJob: async (job: { sourceAssetIds: string[] }) => {
+          jobSources.push(job.sourceAssetIds);
+          return { job: { id: 'job-1', state: 'FAILED' }, dispatch: {}, deduplicated: false };
+        },
+      },
+      shutdown: () => {},
+    } as unknown as AILabPlatform;
+    const input = Readable.from([
+      'project sample\n',
+      `load "${firstPath}"\n`,
+      `load "${secondPath}"\n`,
+      'edit slow cuts\n',
+      'exit\n',
+    ]);
+    const out = new Writable({
+      write(_chunk, _encoding, callback) {
+        callback();
+      },
+    });
+
+    await runInteractiveEditor(fakePlatform, { input, output: out });
+
+    assert.deepEqual(jobSources, [['second.mp4']]);
   });
 });
