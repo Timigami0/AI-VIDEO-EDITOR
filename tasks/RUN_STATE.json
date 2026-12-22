@@ -3,9 +3,9 @@
   "branch": "claude/magical-brahmagupta-ognyx7",
   "active_card": null,
   "next_card": null,
-  "step": "paused_after_CARD-006",
-  "pushes_used": 6,
-  "push_cap": 6,
+  "step": "paused_CARD-003_blocked",
+  "pushes_used": 7,
+  "push_cap": 8,
   "pause_command": "pause project",
   "resume_command": "resume project",
   "cards": {
@@ -22,9 +22,10 @@
     },
     "CARD-003": {
       "status": "BLOCKED",
-      "reject_count": 3,
+      "reject_count": 5,
       "checker": "FAIL",
-      "patch": "tasks/blocked/CARD-003.patch"
+      "patch": "tasks/blocked/CARD-003.patch",
+      "rejects_since_unblock": 2
     },
     "CARD-004": {
       "status": "ACCEPTED",
@@ -50,6 +51,9 @@
     "CARD-003 reject 2: audio-only source reported video rules as applied. BLOCKED; not merged.",
     "User unblocked CARD-003 for one final pass after CARD-005; 2 more pushes allowed.",
     "CARD-003 final pass rejected: false rules-applied output when video is shorter than the file or a trim lands at the end. BLOCKED; not merged.",
-    "Paused after CARD-006; push cap reached (6 of 6). CARD-003 stays BLOCKED."
+    "Paused after CARD-006; push cap reached (6 of 6). CARD-003 stays BLOCKED.",
+    "Resumed: user unblocked CARD-003 again with 2 more pushes (cap 8). Two failures in this pass set it back to BLOCKED.",
+    "CARD-003 reject after resume (1 of 2): audio check read one packet, so normal AAC volume edits were rejected.",
+    "CARD-003 reject after resume (2 of 2): input-side -t overruns when a track starts late. BLOCKED; not merged. 1 push left of the cap."
   ]
 }

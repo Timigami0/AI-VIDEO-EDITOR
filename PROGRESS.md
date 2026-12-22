@@ -195,10 +195,9 @@ When command execution is permitted, run `npm run typecheck`, `npm test`, and `n
 - Checker PASS; mutation check went red and back to green. `scripts/check.sh`: 136 passed, 0 failed.
 
 ## CARD-003: Reject Unrecognised Edit Instructions (BLOCKED, not merged)
-- Rejected by the Checker three times. The latest work is in `tasks/blocked/CARD-003.patch`; details are in `tasks/BACKLOG.md`.
+- Rejected by the Checker five times, twice in the resumed pass. The latest work is in `tasks/blocked/CARD-003.patch`; details are in `tasks/BACKLOG.md`.
 - Until it is merged, an unrecognised instruction still re-encodes the video unchanged.
-- The patch now needs `git apply --3way tasks/blocked/CARD-003.patch`. With it applied, 180 of 181 tests pass:
-  the CARD-006 CLI test uses `edit slow cuts`, which the patch rejects.
+- The patch applies with `git apply` and passes 197 of 197 tests, but trims overrun when the audio or video track starts late.
 
 ## CARD-004: Final Export Only After Sign-off (2026-12-22, ACCEPTED, `758d3d8`)
 - Explicit sign-off writes a `final_export` copy of the job's own preview, verified by hash. A job with no rendered preview is refused.

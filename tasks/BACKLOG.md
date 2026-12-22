@@ -10,20 +10,23 @@ Found by reading the code on 2026-12-22; not yet reproduced.
 `src/systems/cloud-workers/simulated-worker.ts` returns the rendered file as `contentBase64`.
 Node's maximum string length (about 512 MiB of characters) caps this at roughly 400 MB of video.
 
-## CARD-003: BLOCKED after a third Checker rejection (not merged)
-Unmerged work is in `tasks/blocked/CARD-003.patch` (apply with `git apply --3way`; after CARD-006, change `edit slow cuts` in its CLI test to a supported instruction). It passed 173/173 tests but was rejected.
+## CARD-003: BLOCKED again after the resumed pass (two more Checker rejections, not merged)
+Unmerged work is in `tasks/blocked/CARD-003.patch` (apply with `git apply`). It passed 197/197 tests but was rejected.
 
-- Fixed in the patch: false "Render rules applied" for an empty source and for an audio-only source.
-- Open (reproduced by the Checker): the trim guard and fade-out timing use the file duration, not the video stream duration.
-  With 2s of video and 10s of audio, "trim the first 5 seconds, resize" outputs no video, and "fade out" never fades.
-  Trimming from 1.99s of a 2s clip produces a file with no streams. All still print "Render rules applied".
-- Suggested: use the video stream duration, and fail the job if the output has no video frame.
+- Fixed in the patch: false "Render rules applied" for empty and audio-only sources; trim and fade timing now use the
+  video stream's duration; a render with no video frame fails and leaves no file; trim + speed + fade-out timing.
+- Open (reproduced by the Checker, a regression against this branch): the patch moves `-t` before `-i`. FFmpeg then counts
+  it per stream, so a trim overruns when the audio or video track starts late. With audio starting at 2s,
+  "trim to 5 seconds" gives about 7s; with video starting at 3s, "trim to 5 seconds, fade out" gives 8s, the last 3s black.
+- Suggested by the Checker (tried with plain FFmpeg only): keep the input `-t` and add an output `-t` of keep / speed.
+  Add trim tests for late-starting audio and late-starting video.
 
 On this branch, unrecognised instructions therefore still re-encode the video unchanged.
 
 ## Other parser gaps seen during CARD-003 review (not fixed)
 - `reduce volume by 100%` or `to 0%` silently becomes 70% volume.
 - Unsupported parts of a partly recognised instruction are ignored without a warning.
+- A comma right after a colon-format end time (`to 00:00:03, ...`) silently drops the trim.
 - If `ffprobe` fails, the source is treated as having no audio and unknown duration.
 - Trim combined with speed and fade-out places the fade-out at the wrong time.
 

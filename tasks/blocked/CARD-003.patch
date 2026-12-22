@@ -1,5 +1,5 @@
 diff --git a/src/interactive-cli.ts b/src/interactive-cli.ts
-index ed05e9a..13c9c12 100644
+index 7dfc480..4906d49 100644
 --- a/src/interactive-cli.ts
 +++ b/src/interactive-cli.ts
 @@ -4,6 +4,7 @@ import { createInterface } from 'node:readline/promises';
@@ -40,14 +40,30 @@ index ed05e9a..13c9c12 100644
            }
 +          write(`Render rules applied: ${renderRules.join('; ')}.`);
            qaReviewedReportId = undefined;
-           const previewAssets = platform.registry.listProjectAssets(projectId, 'preview_video');
-           const qaAssetId = previewAssets.at(-1)?.id;
+           const qaAssetId = platform.registry.listProjectAssets(projectId, 'preview_video')
+             .filter((asset) => asset.metadata.jobId === activeJobId)
 diff --git a/src/systems/cloud-workers/ffmpeg-instruction-parser.ts b/src/systems/cloud-workers/ffmpeg-instruction-parser.ts
-index 14b2c54..54c3823 100644
+index 14b2c54..34171bb 100644
 --- a/src/systems/cloud-workers/ffmpeg-instruction-parser.ts
 +++ b/src/systems/cloud-workers/ffmpeg-instruction-parser.ts
-@@ -24,6 +24,8 @@ export interface FFmpegMediaInfo {
+@@ -7,7 +7,7 @@
+ export interface FFmpegRenderPlan {
+   /** `-ss` seek offset in seconds; `null` means "start at the beginning". */
+   startSeconds: number | null;
+-  /** `-t` output duration in seconds; `null` means "keep the remaining source". */
++  /** `-t` length of source to keep, in seconds and before any speed change; `null` means "keep the remaining source". */
+   durationSeconds: number | null;
+   /** `scale=W:H` target size; `null` means "keep the source resolution". */
+   scale: { width: number; height: number } | null;
+@@ -20,10 +20,14 @@ export interface FFmpegRenderPlan {
+ }
+ 
+ export interface FFmpegMediaInfo {
+-  /** Source duration in seconds, or `null` when it could not be probed. */
++  /** Where the video stream ends, in seconds from the start of the file, or `null` when it could not be probed. */
    durationSec: number | null;
++  /** Where the video stream starts, in seconds from the start of the file; `0` when omitted. */
++  videoStartSec?: number;
    /** Whether the source contains an audio stream. */
    hasAudio: boolean;
 +  /** Whether the source contains a real video stream; attached cover art does not count. */
@@ -55,7 +71,62 @@ index 14b2c54..54c3823 100644
  }
  
  export interface FFmpegArgsContext {
-@@ -321,3 +323,38 @@ export function buildFFmpegArgs(context: FFmpegArgsContext): string[] {
+@@ -224,10 +228,11 @@ export function buildFFmpegRenderPlan(instruction: string): FFmpegRenderPlan {
+   };
+ }
+ 
+-function resolveTrimmedDuration(plan: FFmpegRenderPlan, sourceDurationSec: number | null): number | null {
+-  if (plan.durationSeconds !== null) return plan.durationSeconds;
+-  if (sourceDurationSec === null) return null;
+-  return Math.max(0, sourceDurationSec - (plan.startSeconds ?? 0));
++/** Length of video left after trimming, before any speed change. A requested length cannot exceed what the video has. */
++function resolveTrimmedDuration(plan: FFmpegRenderPlan, videoEndSec: number | null): number | null {
++  if (videoEndSec === null) return null;
++  const remaining = Math.max(0, videoEndSec - (plan.startSeconds ?? 0));
++  return plan.durationSeconds === null ? remaining : Math.min(plan.durationSeconds, remaining);
+ }
+ 
+ function buildAtempoChain(factor: number): string[] {
+@@ -251,6 +256,7 @@ function buildAtempoChain(factor: number): string[] {
+ function buildVideoFilters(
+   plan: FFmpegRenderPlan,
+   trimmedDurationSec: number | null,
++  videoStartSec: number,
+ ): string[] {
+   const filters: string[] = [];
+   if (plan.scale) {
+@@ -264,7 +270,8 @@ function buildVideoFilters(
+     );
+   }
+   if (plan.fadeInDurationSec !== null) {
+-    filters.push(`fade=t=in:st=0:d=${formatNumber(plan.fadeInDurationSec)}`);
++    const start = Math.max(0, videoStartSec - (plan.startSeconds ?? 0)) / (plan.speedFactor ?? 1);
++    filters.push(`fade=t=in:st=${formatNumber(start)}:d=${formatNumber(plan.fadeInDurationSec)}`);
+   }
+   if (plan.fadeOutDurationSec !== null && trimmedDurationSec !== null && trimmedDurationSec > 0) {
+     const outputDuration = plan.speedFactor !== null && plan.speedFactor > 0
+@@ -297,15 +304,13 @@ export function buildFFmpegArgs(context: FFmpegArgsContext): string[] {
+   if (plan.startSeconds !== null && plan.startSeconds > 0) {
+     args.push('-ss', formatNumber(plan.startSeconds));
+   }
+-  args.push('-i', inputPath);
+-
+-  const requestedTrim = plan.startSeconds !== null || plan.durationSeconds !== null;
+   const trimmedDuration = resolveTrimmedDuration(plan, media.durationSec);
+-  if (requestedTrim && trimmedDuration !== null && trimmedDuration > 0) {
+-    args.push('-t', formatNumber(trimmedDuration));
+-  }
++  const keepSeconds = plan.durationSeconds ?? (plan.startSeconds !== null ? trimmedDuration : null);
++  // Placed before `-i` so it limits the source, not the output of a speed change.
++  if (keepSeconds !== null && keepSeconds > 0) args.push('-t', formatNumber(keepSeconds));
++  args.push('-i', inputPath);
+ 
+-  const videoFilters = buildVideoFilters(plan, trimmedDuration);
++  const videoFilters = buildVideoFilters(plan, trimmedDuration, media.videoStartSec ?? 0);
+   if (videoFilters.length > 0) args.push('-vf', videoFilters.join(','));
+ 
+   const audioFilters = buildAudioFilters(plan);
+@@ -321,3 +326,40 @@ export function buildFFmpegArgs(context: FFmpegArgsContext): string[] {
    );
    return args;
  }
@@ -85,11 +156,13 @@ index 14b2c54..54c3823 100644
 +  if (plan.volumeFilter && !media.hasAudio) {
 +    return 'Cannot change volume: no audio stream was detected in the source.';
 +  }
-+  if (plan.startSeconds !== null && media.durationSec !== null && plan.startSeconds >= media.durationSec) {
-+    return 'Cannot trim: the start time is at or beyond the end of the source.';
++  if (plan.startSeconds !== null && media.durationSec === null) {
++    return 'Cannot trim: the video duration could not be determined.';
 +  }
-+  const trimmedDuration = resolveTrimmedDuration(plan, media.durationSec);
-+  if (plan.fadeOutDurationSec !== null && (trimmedDuration === null || trimmedDuration <= 0)) {
++  if (plan.startSeconds !== null && media.durationSec !== null && plan.startSeconds >= media.durationSec) {
++    return 'Cannot trim: the start time is at or beyond the end of the video.';
++  }
++  if (plan.fadeOutDurationSec !== null && media.durationSec === null) {
 +    return 'Cannot fade out: the video duration could not be determined.';
 +  }
 +  return null;
@@ -108,7 +181,7 @@ index 2dbb770..49c6e17 100644
    type FFmpegArgsContext,
    type FFmpegMediaInfo,
 diff --git a/src/systems/cloud-workers/simulated-worker.ts b/src/systems/cloud-workers/simulated-worker.ts
-index d4e7b49..238502a 100644
+index d4e7b49..2ff446e 100644
 --- a/src/systems/cloud-workers/simulated-worker.ts
 +++ b/src/systems/cloud-workers/simulated-worker.ts
 @@ -7,6 +7,7 @@ import { createId, nowIso, SCHEMA_VERSION } from '../../core/types/common.ts';
@@ -119,12 +192,38 @@ index d4e7b49..238502a 100644
    type FFmpegMediaInfo,
  } from './ffmpeg-instruction-parser.ts';
  import type {
-@@ -39,21 +40,23 @@ function runProcess(executable: string, args: string[]): Promise<ProcessResult>
+@@ -39,21 +40,83 @@ function runProcess(executable: string, args: string[]): Promise<ProcessResult>
    });
  }
  
 -/** Reads source duration and audio presence so time-based and audio filters can be applied safely. */
-+/** Reads source duration and stream presence so time-based and audio filters can be applied safely. */
++function parseSeconds(value: string | undefined): number | null {
++  const seconds = Number.parseFloat(value ?? '');
++  return Number.isFinite(seconds) ? seconds : null;
++}
++
++/** Start and end of one stream from its packets, for containers that store no stream duration (e.g. Matroska). */
++async function measureStream(inputPath: string, index: number): Promise<{ start: number; end: number } | null> {
++  const { stdout } = await runProcess('ffprobe', [
++    '-v', 'error', '-select_streams', String(index),
++    '-show_entries', 'packet=pts_time,duration_time', '-of', 'csv=p=0', inputPath,
++  ]);
++  let start = Infinity;
++  let end = -Infinity;
++  for (const line of stdout.split('\n')) {
++    const [pts, duration] = line.split(',');
++    const time = parseSeconds(pts);
++    if (time === null) continue;
++    start = Math.min(start, time);
++    end = Math.max(end, time + (parseSeconds(duration) ?? 0));
++  }
++  return end > start ? { start, end } : null;
++}
++
++/**
++ * Reads stream presence and the video stream's own timing, so time-based and audio filters can be applied safely.
++ * The container duration is never used: audio may run longer than the video.
++ */
  async function probeMedia(inputPath: string): Promise<FFmpegMediaInfo> {
    try {
      const { stdout } = await runProcess('ffprobe', [
@@ -132,32 +231,83 @@ index d4e7b49..238502a 100644
      ]);
      const document = JSON.parse(stdout) as {
 -      streams?: Array<{ codec_type?: string }>;
-+      streams?: Array<{ codec_type?: string; disposition?: { attached_pic?: number } }>;
-       format?: { duration?: string };
-     };
-     const duration = Number(document.format?.duration ?? Number.NaN);
--    const hasAudio = (document.streams ?? []).some((stream) => stream.codec_type === 'audio');
--    return { durationSec: Number.isFinite(duration) ? duration : null, hasAudio };
+-      format?: { duration?: string };
++      streams?: Array<{
++        index: number;
++        codec_type?: string;
++        start_time?: string;
++        duration?: string;
++        disposition?: { attached_pic?: number };
++      }>;
++      format?: { start_time?: string };
++    };
 +    const streams = document.streams ?? [];
 +    const hasAudio = streams.some((stream) => stream.codec_type === 'audio');
-+    const hasVideo = streams.some((stream) => stream.codec_type === 'video' && stream.disposition?.attached_pic !== 1);
-+    return { durationSec: Number.isFinite(duration) ? duration : null, hasAudio, hasVideo };
++    const video = streams.find((stream) => stream.codec_type === 'video' && stream.disposition?.attached_pic !== 1);
++    if (!video) return { durationSec: null, hasAudio, hasVideo: false };
++    const start = parseSeconds(video.start_time) ?? 0;
++    const duration = parseSeconds(video.duration);
++    const span = duration !== null && duration > 0
++      ? { start, end: start + duration }
++      : await measureStream(inputPath, video.index);
++    // FFmpeg shifts timestamps so that the file, not the video stream, starts at zero.
++    const fileStart = parseSeconds(document.format?.start_time) ?? 0;
++    return {
++      durationSec: span ? span.end - fileStart : null,
++      videoStartSec: span ? Math.max(0, span.start - fileStart) : 0,
++      hasAudio,
++      hasVideo: true,
+     };
+-    const duration = Number(document.format?.duration ?? Number.NaN);
+-    const hasAudio = (document.streams ?? []).some((stream) => stream.codec_type === 'audio');
+-    return { durationSec: Number.isFinite(duration) ? duration : null, hasAudio };
    } catch {
 -    return { durationSec: null, hasAudio: false };
 +    return { durationSec: null, hasAudio: false, hasVideo: false };
++  }
++}
++
++/**
++ * Whether the first video (`v`) or audio (`a`) stream of a file has at least one decodable frame.
++ * Reads several packets because the first AAC packet is encoder padding that decodes to nothing.
++ */
++async function hasFrame(filePath: string, stream: 'v' | 'a'): Promise<boolean> {
++  try {
++    const { stdout } = await runProcess('ffprobe', [
++      '-v', 'error', '-select_streams', `${stream}:0`, '-read_intervals', '%+#20',
++      '-show_entries', 'frame=media_type', '-of', 'csv=p=0', filePath,
++    ]);
++    return stdout.trim() !== '';
++  } catch {
++    return false;
    }
  }
  
-@@ -68,6 +71,8 @@ async function renderLocalVideo(
+@@ -68,9 +131,21 @@ async function renderLocalVideo(
    const instruction = typeof instructions.instruction === 'string' ? instructions.instruction : '';
    const plan = buildFFmpegRenderPlan(instruction);
    const media = await probeMedia(inputPath);
 +  const problem = findRenderPlanProblem(plan, media);
 +  if (problem) throw new Error(problem);
    const args = buildFFmpegArgs({ plan, inputPath, outputPath, media });
-   await runProcess('ffmpeg', args);
-   return { path: outputPath, content: await fs.readFile(outputPath) };
-@@ -138,28 +143,28 @@ export class SimulatedWorkerAdapter implements WorkerAdapter {
+-  await runProcess('ffmpeg', args);
+-  return { path: outputPath, content: await fs.readFile(outputPath) };
++  try {
++    await runProcess('ffmpeg', args);
++    // FFmpeg exits 0 even when a trim leaves nothing to encode.
++    if (!(await hasFrame(outputPath, 'v'))) throw new Error('The render produced no video frame.');
++    if (plan.volumeFilter && !(await hasFrame(outputPath, 'a'))) {
++      throw new Error('Cannot change volume: the render contains no audio.');
++    }
++    return { path: outputPath, content: await fs.readFile(outputPath) };
++  } catch (error) {
++    await fs.rm(outputPath, { force: true });
++    throw error;
++  }
+ }
+ 
+ export type SimulatedStageHandler = (
+@@ -138,28 +213,28 @@ export class SimulatedWorkerAdapter implements WorkerAdapter {
      this.stageHandler =
        options?.stageHandler ??
        (async (stageName, contract) => {
@@ -207,10 +357,10 @@ index d4e7b49..238502a 100644
          }
          const payload = Buffer.from(
 diff --git a/tests/unit/app-interface.test.ts b/tests/unit/app-interface.test.ts
-index 55d2acb..e9eba56 100644
+index 5509ee0..e0fad13 100644
 --- a/tests/unit/app-interface.test.ts
 +++ b/tests/unit/app-interface.test.ts
-@@ -308,7 +308,7 @@ describe('Application Interface System 11', () => {
+@@ -311,7 +311,7 @@ describe('Application Interface System 11', () => {
          actor: 'editor',
          styleProfileId: instruction.styleProfile?.id ?? style.id,
          sourceAssetIds: [source.id],
@@ -220,14 +370,14 @@ index 55d2acb..e9eba56 100644
        });
        assert.equal(started.job.state, 'AWAITING_APPROVAL');
 diff --git a/tests/unit/ffmpeg-instruction-parser.test.ts b/tests/unit/ffmpeg-instruction-parser.test.ts
-index e146200..f427975 100644
+index e146200..d588a8d 100644
 --- a/tests/unit/ffmpeg-instruction-parser.test.ts
 +++ b/tests/unit/ffmpeg-instruction-parser.test.ts
 @@ -1,5 +1,12 @@
  import assert from 'node:assert/strict';
 -import { describe, it } from 'node:test';
 +import { execFile } from 'node:child_process';
-+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
++import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 +import { tmpdir } from 'node:os';
 +import path from 'node:path';
 +import { describe, it, type TestContext } from 'node:test';
@@ -246,7 +396,26 @@ index e146200..f427975 100644
    });
  }
  
-@@ -138,3 +145,175 @@ describe('FFmpeg instruction parser', () => {
+@@ -129,6 +136,18 @@ describe('FFmpeg instruction parser', () => {
+     assert.equal(valueAfter(args, '-vf'), 'setpts=PTS/2');
+   });
+ 
++  it('limits the source before the speed change, so trimmed length and fade-out agree', () => {
++    const args = argsFor('trim to 8 seconds, slow down by 2x, fade out');
++    assert.ok(args.indexOf('-t') < args.indexOf('-i'));
++    assert.equal(valueAfter(args, '-t'), '8');
++    assert.equal(valueAfter(args, '-vf'), 'setpts=PTS*2,fade=t=out:st=15:d=1');
++  });
++
++  it('ends the fade-out with the video when the requested trim is longer', () => {
++    assert.equal(valueAfter(argsFor('trim to 30 seconds, fade out'), '-vf'), 'fade=t=out:st=19:d=1');
++    assert.equal(valueAfter(argsFor('cut from 10 to 25, fade out'), '-vf'), 'fade=t=out:st=9:d=1');
++  });
++
+   it('falls back to a clean re-encode when nothing matches', () => {
+     const args = argsFor('make it more cinematic');
+     assert.equal(valueAfter(args, '-vf'), undefined);
+@@ -138,3 +157,290 @@ describe('FFmpeg instruction parser', () => {
      assert.equal(args.at(-1), 'output.mp4');
    });
  });
@@ -277,11 +446,15 @@ index e146200..f427975 100644
 +
 +  it('reports a fade-out when the duration cannot be determined', () => {
 +    assert.match(problem('fade out', { durationSec: null, hasAudio: true, hasVideo: true }) ?? '', /fade out.*duration/i);
-+    assert.equal(problem('trim to 5 seconds and fade out', { durationSec: null, hasAudio: true, hasVideo: true }), null);
++    assert.match(problem('trim to 5 seconds and fade out', { durationSec: null, hasAudio: true, hasVideo: true }) ?? '', /fade out.*duration/i);
 +  });
 +
 +  it('reports a trim that starts at or beyond the end of the source', () => {
 +    assert.match(problem('trim the first 30 seconds', withAudio) ?? '', /beyond the end/i);
++  });
++
++  it('reports a trimmed start when the duration cannot be determined', () => {
++    assert.match(problem('trim the first 3 seconds', { durationSec: null, hasAudio: true, hasVideo: true }) ?? '', /trim.*duration/i);
 +  });
 +
 +  it('accepts applicable rules', () => {
@@ -421,9 +594,120 @@ index e146200..f427975 100644
 +      assert.equal(result.producedAssets.length, 0);
 +    });
 +  }
++
++  // Each source is built from streams of different lengths; `luma` lists the average brightness of every output frame.
++  async function renderStreams(t: TestContext, instruction: string, build: string[], fileName = 'clip.mp4') {
++    const directory = await mkdtemp(path.join(tmpdir(), 'ai-lab-timing-'));
++    const previousCwd = process.cwd();
++    process.chdir(directory);
++    t.after(async () => {
++      process.chdir(previousCwd);
++      await rm(directory, { recursive: true, force: true });
++    });
++    await promisify(execFile)('ffmpeg', ['-hide_banner', '-loglevel', 'error', ...build, path.join(directory, fileName)]);
++    const worker = new SimulatedWorkerAdapter({ assetRoot: directory, ffmpegRenderingEnabled: true });
++    const result = await worker.executeJob(await worker.allocateWorker('job-1'), {
++      schemaVersion: '1',
++      jobId: 'job-1',
++      jobType: 'edit',
++      idempotencyKey: 'job-1',
++      inputAssets: [{ assetId: 'a', kind: 'original_video', storageBackend: 'local_fs', storageRef: fileName, contentHash: 'x' }],
++      requiredCapabilities: [],
++      requiredSoftware: [],
++      stagesToRun: ['render_preview'],
++      instructions: { instruction },
++      outputDestination: { projectId: 'p', storageBackend: 'local_fs', basePrefix: 'p' },
++      checkpoint: null,
++      executionLimits: { maxDurationSeconds: 60, maxOutputBytes: 10_000_000 },
++    });
++    let luma: number[] = [];
++    if (result.status === 'completed') {
++      const { stdout } = await promisify(execFile)('ffmpeg', [
++        '-hide_banner', '-loglevel', 'error', '-i', path.join('outputs', 'job-1.mp4'),
++        '-vf', 'scale=1:1:flags=area,format=gray', '-fps_mode', 'passthrough', '-f', 'rawvideo', '-',
++      ], { encoding: 'buffer' });
++      luma = [...stdout];
++    }
++    return { result, luma, outputs: await readdir('outputs') };
++  }
++
++  const video = (seconds: number) => ['-f', 'lavfi', '-i', `color=white:size=320x240:rate=10:duration=${seconds}`];
++  const audio = (seconds: number) => ['-f', 'lavfi', '-i', `sine=duration=${seconds}`];
++  const encode = ['-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac'];
++  const longAudio = [...video(2), ...audio(10), ...encode];
++
++  function assertFadesOut(luma: number[], frames: number): void {
++    // FFmpeg rounds a sped-up clip to the source frame rate, which can add up to two frames.
++    assert.ok(Math.abs(luma.length - frames) <= 2, `${luma.length} frames, expected ${frames}`);
++    assert.ok(luma[0]! > 200, `first frame ${luma[0]}`);
++    assert.ok(luma.at(-1)! < 80, `last frame ${luma.at(-1)}`);
++    // Fading only at the end: the middle is still at full brightness.
++    assert.ok(luma[Math.floor(frames / 2) - 1]! > 200, `frames ${luma.join(',')}`);
++  }
++
++  it('fails a trim past the end of the video even when the audio is longer', async (t) => {
++    const { result, outputs } = await renderStreams(t, 'trim the first 5 seconds, resize to 160x120', longAudio);
++    assert.equal(result.status, 'failed');
++    assert.match(result.error?.message ?? '', /beyond the end/i);
++    assert.deepEqual(outputs, []);
++  });
++
++  it('fails and leaves no file when the render contains no video frame', async (t) => {
++    const { result, outputs } = await renderStreams(t, 'trim the first 1.99 seconds, resize to 160x120', [...video(2), ...encode]);
++    assert.equal(result.status, 'failed');
++    assert.match(result.error?.message ?? '', /no video frame/i);
++    assert.equal(result.producedAssets.length, 0);
++    assert.deepEqual(outputs, []);
++  });
++
++  it('fails a volume change when the trimmed part has no audio left', async (t) => {
++    const { result, outputs } = await renderStreams(t, 'trim the first 2 seconds, make it louder', [...video(3), ...audio(1), ...encode]);
++    assert.equal(result.status, 'failed');
++    assert.match(result.error?.message ?? '', /no audio/i);
++    assert.deepEqual(outputs, []);
++  });
++
++  async function meanVolume(file: string): Promise<number> {
++    const { stderr } = await promisify(execFile)('ffmpeg', ['-hide_banner', '-i', file, '-vn', '-af', 'volumedetect', '-f', 'null', '-']);
++    return Number(/mean_volume: (-?[\d.]+) dB/.exec(stderr)?.[1]);
++  }
++
++  for (const file of ['clip.mp4', 'clip.mkv']) {
++    for (const trim of ['', 'trim the first 1 seconds, ']) {
++      it(`changes the volume of a normal video (${file}, ${trim ? 'trimmed' : 'untrimmed'})`, async (t) => {
++        const { result } = await renderStreams(t, `${trim}reduce volume by 50%`, [...video(3), ...audio(3), ...encode], file);
++        assert.equal(result.status, 'completed', result.error?.message);
++        const change = await meanVolume(path.join('outputs', 'job-1.mp4')) - await meanVolume(file);
++        assert.ok(Math.abs(change + 6) < 1, `volume changed by ${change} dB`);
++      });
++    }
++  }
++
++  const fadeOuts = [
++    { name: 'the audio is longer than the video', instruction: 'fade out', build: longAudio, file: 'clip.mp4', frames: 20 },
++    { name: 'the container stores no stream duration', instruction: 'fade out', build: longAudio, file: 'clip.mkv', frames: 20 },
++    { name: 'the requested trim is longer than the video', instruction: 'trim to 5 seconds, fade out', build: longAudio, file: 'clip.mp4', frames: 20 },
++    { name: 'the clip is trimmed and slowed down', instruction: 'cut from 0 to 2, slow down by 2x, fade out', build: [...video(4), ...encode], file: 'clip.mp4', frames: 40 },
++    { name: 'the clip is trimmed and sped up', instruction: 'cut from 0 to 4, speed up by 2x, fade out', build: [...video(8), ...encode], file: 'clip.mp4', frames: 20 },
++  ];
++  for (const { name, instruction, build, file, frames } of fadeOuts) {
++    it(`fades out at the end of the video when ${name}`, async (t) => {
++      const { result, luma } = await renderStreams(t, instruction, build, file);
++      assert.equal(result.status, 'completed', result.error?.message);
++      assertFadesOut(luma, frames);
++    });
++  }
++
++  it('fades in from the first video frame when the video starts after the audio', async (t) => {
++    const { result, luma } = await renderStreams(t, 'fade in', [...audio(5), '-itsoffset', '3', ...video(2), '-map', '0', '-map', '1', '-fps_mode', 'passthrough', ...encode]);
++    assert.equal(result.status, 'completed', result.error?.message);
++    // Frames at 3.0s-4.9s: dark at first, bright once the one-second fade is over.
++    assert.ok(luma.at(-20)! < 80, `frames ${luma.join(',')}`);
++    assert.ok(luma.at(-1)! > 200, `frames ${luma.join(',')}`);
++  });
 +});
 diff --git a/tests/unit/interactive-cli.test.ts b/tests/unit/interactive-cli.test.ts
-index 13e82bc..9f11268 100644
+index 140b153..4da6978 100644
 --- a/tests/unit/interactive-cli.test.ts
 +++ b/tests/unit/interactive-cli.test.ts
 @@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
@@ -453,7 +737,16 @@ index 13e82bc..9f11268 100644
  
      await runInteractiveEditor(fakePlatform, { input, output: out });
  
-@@ -168,7 +168,7 @@ describe('interactive editor CLI', () => {
+@@ -178,7 +178,7 @@ describe('interactive editor CLI', () => {
+         callback();
+       },
+     });
+-    const input = Readable.from(['project sample\n', 'edit slow cuts\n', 'qa\n', 'signoff\n', 'exit\n']);
++    const input = Readable.from(['project sample\n', 'edit fade in\n', 'qa\n', 'signoff\n', 'exit\n']);
+ 
+     await runInteractiveEditor(fakePlatform, { input, output: out });
+ 
+@@ -223,7 +223,7 @@ describe('interactive editor CLI', () => {
        'project sample\n',
        `load "${firstPath}"\n`,
        `load "${secondPath}"\n`,
@@ -462,7 +755,7 @@ index 13e82bc..9f11268 100644
        'exit\n',
      ]);
      const out = new Writable({
-@@ -181,4 +181,75 @@ describe('interactive editor CLI', () => {
+@@ -236,4 +236,75 @@ describe('interactive editor CLI', () => {
  
      assert.deepEqual(jobSources, [['second.mp4']]);
    });
