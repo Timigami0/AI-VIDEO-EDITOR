@@ -1,0 +1,18 @@
+{
+  "status": "RUNNING",
+  "branch": "claude/magical-brahmagupta-ognyx7",
+  "active_card": "CARD-001",
+  "next_card": "CARD-002",
+  "step": "install_and_baseline",
+  "pushes_used": 0,
+  "push_cap": 6,
+  "pause_command": "pause project",
+  "resume_command": "resume project",
+  "cards": {
+    "CARD-001": { "status": "IN_PROGRESS", "reject_count": 0 },
+    "CARD-002": { "status": "TODO", "reject_count": 0 },
+    "CARD-003": { "status": "TODO", "reject_count": 0 },
+    "CARD-004": { "status": "TODO", "reject_count": 0 }
+  },
+  "notes": []
+}
