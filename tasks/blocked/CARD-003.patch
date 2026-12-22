@@ -1,0 +1,833 @@
+diff --git a/src/interactive-cli.ts b/src/interactive-cli.ts
+index 7dfc480..4906d49 100644
+--- a/src/interactive-cli.ts
++++ b/src/interactive-cli.ts
+@@ -4,6 +4,7 @@ import { createInterface } from 'node:readline/promises';
+ import { basename, extname, resolve } from 'node:path';
+ import type { Readable, Writable } from 'node:stream';
+ import { APPROVAL_STEPS } from './systems/approval-workflow/index.ts';
++import { buildFFmpegRenderPlan, describeRenderRules } from './systems/cloud-workers/index.ts';
+ import type { AILabPlatform } from './index.ts';
+ 
+ interface InteractiveCliOptions {
+@@ -11,6 +12,11 @@ interface InteractiveCliOptions {
+   output?: Writable;
+ }
+ 
++const SUPPORTED_EDITS =
++  'trim (e.g. "trim the first 5 seconds", "trim to 8 seconds", "cut from 00:00:10 to 00:00:25"), '
++  + 'resize ("resize to 1280x720"), speed ("speed up by 1.5x", "slow down by 2x"), '
++  + 'fade ("fade in", "fade out"), volume ("reduce volume by 30%", "make it louder")';
++
+ const VIDEO_MIME_TYPES: Record<string, string> = {
+   '.mp4': 'video/mp4',
+   '.mov': 'video/quicktime',
+@@ -134,6 +140,11 @@ export async function runInteractiveEditor(
+             write('Usage: edit <natural-language instruction>');
+             continue;
+           }
++          const renderRules = describeRenderRules(buildFFmpegRenderPlan(instruction));
++          if (renderRules.length === 0) {
++            write(`Instruction not recognised; nothing was changed. Supported edits: ${SUPPORTED_EDITS}.`);
++            continue;
++          }
+           if (!styleProfileId) {
+             write('No style profile is available.');
+             continue;
+@@ -170,6 +181,7 @@ export async function runInteractiveEditor(
+             write(started.job.error?.message ?? 'Job is not ready for review; no approval was started.');
+             continue;
+           }
++          write(`Render rules applied: ${renderRules.join('; ')}.`);
+           qaReviewedReportId = undefined;
+           const qaAssetId = platform.registry.listProjectAssets(projectId, 'preview_video')
+             .filter((asset) => asset.metadata.jobId === activeJobId)
+diff --git a/src/systems/cloud-workers/ffmpeg-instruction-parser.ts b/src/systems/cloud-workers/ffmpeg-instruction-parser.ts
+index 14b2c54..34171bb 100644
+--- a/src/systems/cloud-workers/ffmpeg-instruction-parser.ts
++++ b/src/systems/cloud-workers/ffmpeg-instruction-parser.ts
+@@ -7,7 +7,7 @@
+ export interface FFmpegRenderPlan {
+   /** `-ss` seek offset in seconds; `null` means "start at the beginning". */
+   startSeconds: number | null;
+-  /** `-t` output duration in seconds; `null` means "keep the remaining source". */
++  /** `-t` length of source to keep, in seconds and before any speed change; `null` means "keep the remaining source". */
+   durationSeconds: number | null;
+   /** `scale=W:H` target size; `null` means "keep the source resolution". */
+   scale: { width: number; height: number } | null;
+@@ -20,10 +20,14 @@ export interface FFmpegRenderPlan {
+ }
+ 
+ export interface FFmpegMediaInfo {
+-  /** Source duration in seconds, or `null` when it could not be probed. */
++  /** Where the video stream ends, in seconds from the start of the file, or `null` when it could not be probed. */
+   durationSec: number | null;
++  /** Where the video stream starts, in seconds from the start of the file; `0` when omitted. */
++  videoStartSec?: number;
+   /** Whether the source contains an audio stream. */
+   hasAudio: boolean;
++  /** Whether the source contains a real video stream; attached cover art does not count. */
++  hasVideo: boolean;
+ }
+ 
+ export interface FFmpegArgsContext {
+@@ -224,10 +228,11 @@ export function buildFFmpegRenderPlan(instruction: string): FFmpegRenderPlan {
+   };
+ }
+ 
+-function resolveTrimmedDuration(plan: FFmpegRenderPlan, sourceDurationSec: number | null): number | null {
+-  if (plan.durationSeconds !== null) return plan.durationSeconds;
+-  if (sourceDurationSec === null) return null;
+-  return Math.max(0, sourceDurationSec - (plan.startSeconds ?? 0));
++/** Length of video left after trimming, before any speed change. A requested length cannot exceed what the video has. */
++function resolveTrimmedDuration(plan: FFmpegRenderPlan, videoEndSec: number | null): number | null {
++  if (videoEndSec === null) return null;
++  const remaining = Math.max(0, videoEndSec - (plan.startSeconds ?? 0));
++  return plan.durationSeconds === null ? remaining : Math.min(plan.durationSeconds, remaining);
+ }
+ 
+ function buildAtempoChain(factor: number): string[] {
+@@ -251,6 +256,7 @@ function buildAtempoChain(factor: number): string[] {
+ function buildVideoFilters(
+   plan: FFmpegRenderPlan,
+   trimmedDurationSec: number | null,
++  videoStartSec: number,
+ ): string[] {
+   const filters: string[] = [];
+   if (plan.scale) {
+@@ -264,7 +270,8 @@ function buildVideoFilters(
+     );
+   }
+   if (plan.fadeInDurationSec !== null) {
+-    filters.push(`fade=t=in:st=0:d=${formatNumber(plan.fadeInDurationSec)}`);
++    const start = Math.max(0, videoStartSec - (plan.startSeconds ?? 0)) / (plan.speedFactor ?? 1);
++    filters.push(`fade=t=in:st=${formatNumber(start)}:d=${formatNumber(plan.fadeInDurationSec)}`);
+   }
+   if (plan.fadeOutDurationSec !== null && trimmedDurationSec !== null && trimmedDurationSec > 0) {
+     const outputDuration = plan.speedFactor !== null && plan.speedFactor > 0
+@@ -297,15 +304,13 @@ export function buildFFmpegArgs(context: FFmpegArgsContext): string[] {
+   if (plan.startSeconds !== null && plan.startSeconds > 0) {
+     args.push('-ss', formatNumber(plan.startSeconds));
+   }
+-  args.push('-i', inputPath);
+-
+-  const requestedTrim = plan.startSeconds !== null || plan.durationSeconds !== null;
+   const trimmedDuration = resolveTrimmedDuration(plan, media.durationSec);
+-  if (requestedTrim && trimmedDuration !== null && trimmedDuration > 0) {
+-    args.push('-t', formatNumber(trimmedDuration));
+-  }
++  const keepSeconds = plan.durationSeconds ?? (plan.startSeconds !== null ? trimmedDuration : null);
++  // Placed before `-i` so it limits the source, not the output of a speed change.
++  if (keepSeconds !== null && keepSeconds > 0) args.push('-t', formatNumber(keepSeconds));
++  args.push('-i', inputPath);
+ 
+-  const videoFilters = buildVideoFilters(plan, trimmedDuration);
++  const videoFilters = buildVideoFilters(plan, trimmedDuration, media.videoStartSec ?? 0);
+   if (videoFilters.length > 0) args.push('-vf', videoFilters.join(','));
+ 
+   const audioFilters = buildAudioFilters(plan);
+@@ -321,3 +326,40 @@ export function buildFFmpegArgs(context: FFmpegArgsContext): string[] {
+   );
+   return args;
+ }
++
++/** Readable list of the rules in a plan; empty when the instruction matched none. */
++export function describeRenderRules(plan: FFmpegRenderPlan): string[] {
++  const rules: string[] = [];
++  if (plan.startSeconds !== null) rules.push(`start at ${formatNumber(plan.startSeconds)}s`);
++  if (plan.durationSeconds !== null) rules.push(`keep ${formatNumber(plan.durationSeconds)}s`);
++  if (plan.scale) rules.push(`resize to ${plan.scale.width}x${plan.scale.height}`);
++  if (plan.speedFactor !== null) rules.push(`speed ${formatNumber(plan.speedFactor)}x`);
++  if (plan.fadeInDurationSec !== null) rules.push(`fade in over ${formatNumber(plan.fadeInDurationSec)}s`);
++  if (plan.fadeOutDurationSec !== null) rules.push(`fade out over ${formatNumber(plan.fadeOutDurationSec)}s`);
++  if (plan.volumeFilter) {
++    const value = plan.volumeFilter.slice('volume='.length);
++    if (value.endsWith('dB')) rules.push(`volume ${value.startsWith('-') ? '' : '+'}${value}`);
++    else rules.push(`volume at ${formatNumber(Number(value) * 100)}%`);
++  }
++  return rules;
++}
++
++/** Why a plan cannot be rendered against this source, or `null` when every rule can be applied. */
++export function findRenderPlanProblem(plan: FFmpegRenderPlan, media: FFmpegMediaInfo): string | null {
++  if (describeRenderRules(plan).length === 0) return 'No render rule was recognised in the instruction.';
++  // ffmpeg silently ignores `-vf` without a video stream, so reported rules would be false.
++  if (!media.hasVideo) return 'Cannot render: no video stream was detected in the source.';
++  if (plan.volumeFilter && !media.hasAudio) {
++    return 'Cannot change volume: no audio stream was detected in the source.';
++  }
++  if (plan.startSeconds !== null && media.durationSec === null) {
++    return 'Cannot trim: the video duration could not be determined.';
++  }
++  if (plan.startSeconds !== null && media.durationSec !== null && plan.startSeconds >= media.durationSec) {
++    return 'Cannot trim: the start time is at or beyond the end of the video.';
++  }
++  if (plan.fadeOutDurationSec !== null && media.durationSec === null) {
++    return 'Cannot fade out: the video duration could not be determined.';
++  }
++  return null;
++}
+diff --git a/src/systems/cloud-workers/index.ts b/src/systems/cloud-workers/index.ts
+index 2dbb770..49c6e17 100644
+--- a/src/systems/cloud-workers/index.ts
++++ b/src/systems/cloud-workers/index.ts
+@@ -20,6 +20,8 @@ export { SimulatedWorkerAdapter, type SimulatedStageHandler } from './simulated-
+ export {
+   buildFFmpegArgs,
+   buildFFmpegRenderPlan,
++  describeRenderRules,
++  findRenderPlanProblem,
+   parseTimeToken,
+   type FFmpegArgsContext,
+   type FFmpegMediaInfo,
+diff --git a/src/systems/cloud-workers/simulated-worker.ts b/src/systems/cloud-workers/simulated-worker.ts
+index d4e7b49..2ff446e 100644
+--- a/src/systems/cloud-workers/simulated-worker.ts
++++ b/src/systems/cloud-workers/simulated-worker.ts
+@@ -7,6 +7,7 @@ import { createId, nowIso, SCHEMA_VERSION } from '../../core/types/common.ts';
+ import {
+   buildFFmpegArgs,
+   buildFFmpegRenderPlan,
++  findRenderPlanProblem,
+   type FFmpegMediaInfo,
+ } from './ffmpeg-instruction-parser.ts';
+ import type {
+@@ -39,21 +40,83 @@ function runProcess(executable: string, args: string[]): Promise<ProcessResult>
+   });
+ }
+ 
+-/** Reads source duration and audio presence so time-based and audio filters can be applied safely. */
++function parseSeconds(value: string | undefined): number | null {
++  const seconds = Number.parseFloat(value ?? '');
++  return Number.isFinite(seconds) ? seconds : null;
++}
++
++/** Start and end of one stream from its packets, for containers that store no stream duration (e.g. Matroska). */
++async function measureStream(inputPath: string, index: number): Promise<{ start: number; end: number } | null> {
++  const { stdout } = await runProcess('ffprobe', [
++    '-v', 'error', '-select_streams', String(index),
++    '-show_entries', 'packet=pts_time,duration_time', '-of', 'csv=p=0', inputPath,
++  ]);
++  let start = Infinity;
++  let end = -Infinity;
++  for (const line of stdout.split('\n')) {
++    const [pts, duration] = line.split(',');
++    const time = parseSeconds(pts);
++    if (time === null) continue;
++    start = Math.min(start, time);
++    end = Math.max(end, time + (parseSeconds(duration) ?? 0));
++  }
++  return end > start ? { start, end } : null;
++}
++
++/**
++ * Reads stream presence and the video stream's own timing, so time-based and audio filters can be applied safely.
++ * The container duration is never used: audio may run longer than the video.
++ */
+ async function probeMedia(inputPath: string): Promise<FFmpegMediaInfo> {
+   try {
+     const { stdout } = await runProcess('ffprobe', [
+       '-v', 'error', '-show_format', '-show_streams', '-of', 'json', inputPath,
+     ]);
+     const document = JSON.parse(stdout) as {
+-      streams?: Array<{ codec_type?: string }>;
+-      format?: { duration?: string };
++      streams?: Array<{
++        index: number;
++        codec_type?: string;
++        start_time?: string;
++        duration?: string;
++        disposition?: { attached_pic?: number };
++      }>;
++      format?: { start_time?: string };
++    };
++    const streams = document.streams ?? [];
++    const hasAudio = streams.some((stream) => stream.codec_type === 'audio');
++    const video = streams.find((stream) => stream.codec_type === 'video' && stream.disposition?.attached_pic !== 1);
++    if (!video) return { durationSec: null, hasAudio, hasVideo: false };
++    const start = parseSeconds(video.start_time) ?? 0;
++    const duration = parseSeconds(video.duration);
++    const span = duration !== null && duration > 0
++      ? { start, end: start + duration }
++      : await measureStream(inputPath, video.index);
++    // FFmpeg shifts timestamps so that the file, not the video stream, starts at zero.
++    const fileStart = parseSeconds(document.format?.start_time) ?? 0;
++    return {
++      durationSec: span ? span.end - fileStart : null,
++      videoStartSec: span ? Math.max(0, span.start - fileStart) : 0,
++      hasAudio,
++      hasVideo: true,
+     };
+-    const duration = Number(document.format?.duration ?? Number.NaN);
+-    const hasAudio = (document.streams ?? []).some((stream) => stream.codec_type === 'audio');
+-    return { durationSec: Number.isFinite(duration) ? duration : null, hasAudio };
+   } catch {
+-    return { durationSec: null, hasAudio: false };
++    return { durationSec: null, hasAudio: false, hasVideo: false };
++  }
++}
++
++/**
++ * Whether the first video (`v`) or audio (`a`) stream of a file has at least one decodable frame.
++ * Reads several packets because the first AAC packet is encoder padding that decodes to nothing.
++ */
++async function hasFrame(filePath: string, stream: 'v' | 'a'): Promise<boolean> {
++  try {
++    const { stdout } = await runProcess('ffprobe', [
++      '-v', 'error', '-select_streams', `${stream}:0`, '-read_intervals', '%+#20',
++      '-show_entries', 'frame=media_type', '-of', 'csv=p=0', filePath,
++    ]);
++    return stdout.trim() !== '';
++  } catch {
++    return false;
+   }
+ }
+ 
+@@ -68,9 +131,21 @@ async function renderLocalVideo(
+   const instruction = typeof instructions.instruction === 'string' ? instructions.instruction : '';
+   const plan = buildFFmpegRenderPlan(instruction);
+   const media = await probeMedia(inputPath);
++  const problem = findRenderPlanProblem(plan, media);
++  if (problem) throw new Error(problem);
+   const args = buildFFmpegArgs({ plan, inputPath, outputPath, media });
+-  await runProcess('ffmpeg', args);
+-  return { path: outputPath, content: await fs.readFile(outputPath) };
++  try {
++    await runProcess('ffmpeg', args);
++    // FFmpeg exits 0 even when a trim leaves nothing to encode.
++    if (!(await hasFrame(outputPath, 'v'))) throw new Error('The render produced no video frame.');
++    if (plan.volumeFilter && !(await hasFrame(outputPath, 'a'))) {
++      throw new Error('Cannot change volume: the render contains no audio.');
++    }
++    return { path: outputPath, content: await fs.readFile(outputPath) };
++  } catch (error) {
++    await fs.rm(outputPath, { force: true });
++    throw error;
++  }
+ }
+ 
+ export type SimulatedStageHandler = (
+@@ -138,28 +213,28 @@ export class SimulatedWorkerAdapter implements WorkerAdapter {
+     this.stageHandler =
+       options?.stageHandler ??
+       (async (stageName, contract) => {
+-        if (stageName === 'render_preview' && this.ffmpegRenderingEnabled && this.assetRoot) {
++        // With rendering enabled, a preview is either really rendered or the job fails: never simulated.
++        if (stageName === 'render_preview' && this.ffmpegRenderingEnabled) {
+           const source = contract.inputAssets.find((asset) => asset.kind === 'original_video' && asset.storageBackend === 'local_fs');
+-          if (source) {
+-            const sourcePath = safeResolvePath(this.assetRoot, source.storageRef);
+-            try {
+-              const stat = await fs.stat(sourcePath);
+-              if (stat.isFile() && stat.size > 0) {
+-                const rendered = await renderLocalVideo(sourcePath, contract.jobId, contract.instructions);
+-                return {
+-                  producedAsset: {
+-                    kind: 'preview_video',
+-                    fileName: path.basename(rendered.path),
+-                    mimeType: 'video/mp4',
+-                    content: rendered.content,
+-                    metadata: { renderedWith: 'ffmpeg' },
+-                  },
+-                  cursorPatch: { [`completed_${stageName}`]: true, renderedWith: 'ffmpeg' },
+-                };
+-              }
+-            } catch (error) {
+-              return { failReason: `Local ffmpeg render failed: ${error instanceof Error ? error.message : String(error)}` };
++          const sourcePath = source && this.assetRoot ? safeResolvePath(this.assetRoot, source.storageRef) : null;
++          try {
++            const stat = sourcePath ? await fs.stat(sourcePath) : null;
++            if (!sourcePath || !stat?.isFile() || stat.size === 0) {
++              throw new Error('No non-empty local video source is available to render.');
+             }
++            const rendered = await renderLocalVideo(sourcePath, contract.jobId, contract.instructions);
++            return {
++              producedAsset: {
++                kind: 'preview_video',
++                fileName: path.basename(rendered.path),
++                mimeType: 'video/mp4',
++                content: rendered.content,
++                metadata: { renderedWith: 'ffmpeg' },
++              },
++              cursorPatch: { [`completed_${stageName}`]: true, renderedWith: 'ffmpeg' },
++            };
++          } catch (error) {
++            return { failReason: `Local ffmpeg render failed: ${error instanceof Error ? error.message : String(error)}` };
+           }
+         }
+         const payload = Buffer.from(
+diff --git a/tests/unit/app-interface.test.ts b/tests/unit/app-interface.test.ts
+index 5509ee0..e0fad13 100644
+--- a/tests/unit/app-interface.test.ts
++++ b/tests/unit/app-interface.test.ts
+@@ -311,7 +311,7 @@ describe('Application Interface System 11', () => {
+         actor: 'editor',
+         styleProfileId: instruction.styleProfile?.id ?? style.id,
+         sourceAssetIds: [source.id],
+-        instruction: 'Use slower cuts and softer zooms',
++        instruction: 'Use slower cuts and softer zooms, fade in',
+         idempotencyKey: 'integrated-project-edit-1',
+       });
+       assert.equal(started.job.state, 'AWAITING_APPROVAL');
+diff --git a/tests/unit/ffmpeg-instruction-parser.test.ts b/tests/unit/ffmpeg-instruction-parser.test.ts
+index e146200..d588a8d 100644
+--- a/tests/unit/ffmpeg-instruction-parser.test.ts
++++ b/tests/unit/ffmpeg-instruction-parser.test.ts
+@@ -1,5 +1,12 @@
+ import assert from 'node:assert/strict';
+-import { describe, it } from 'node:test';
++import { execFile } from 'node:child_process';
++import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
++import { tmpdir } from 'node:os';
++import path from 'node:path';
++import { describe, it, type TestContext } from 'node:test';
++import { promisify } from 'node:util';
++import * as parser from '../../src/systems/cloud-workers/ffmpeg-instruction-parser.ts';
++import { SimulatedWorkerAdapter } from '../../src/systems/cloud-workers/simulated-worker.ts';
+ import {
+   buildFFmpegArgs,
+   buildFFmpegRenderPlan,
+@@ -12,7 +19,7 @@ function argsFor(instruction: string, durationSec = 20, hasAudio = true): string
+     plan,
+     inputPath: 'input.mp4',
+     outputPath: 'output.mp4',
+-    media: { durationSec, hasAudio },
++    media: { durationSec, hasAudio, hasVideo: true },
+   });
+ }
+ 
+@@ -129,6 +136,18 @@ describe('FFmpeg instruction parser', () => {
+     assert.equal(valueAfter(args, '-vf'), 'setpts=PTS/2');
+   });
+ 
++  it('limits the source before the speed change, so trimmed length and fade-out agree', () => {
++    const args = argsFor('trim to 8 seconds, slow down by 2x, fade out');
++    assert.ok(args.indexOf('-t') < args.indexOf('-i'));
++    assert.equal(valueAfter(args, '-t'), '8');
++    assert.equal(valueAfter(args, '-vf'), 'setpts=PTS*2,fade=t=out:st=15:d=1');
++  });
++
++  it('ends the fade-out with the video when the requested trim is longer', () => {
++    assert.equal(valueAfter(argsFor('trim to 30 seconds, fade out'), '-vf'), 'fade=t=out:st=19:d=1');
++    assert.equal(valueAfter(argsFor('cut from 10 to 25, fade out'), '-vf'), 'fade=t=out:st=9:d=1');
++  });
++
+   it('falls back to a clean re-encode when nothing matches', () => {
+     const args = argsFor('make it more cinematic');
+     assert.equal(valueAfter(args, '-vf'), undefined);
+@@ -138,3 +157,290 @@ describe('FFmpeg instruction parser', () => {
+     assert.equal(args.at(-1), 'output.mp4');
+   });
+ });
++
++describe('render rule reporting and applicability', () => {
++  const withAudio = { durationSec: 20, hasAudio: true, hasVideo: true };
++
++  function problem(instruction: string, media: parser.FFmpegMediaInfo): string | null {
++    return parser.findRenderPlanProblem(buildFFmpegRenderPlan(instruction), media);
++  }
++
++  it('describes every matched rule in readable form', () => {
++    const plan = buildFFmpegRenderPlan('cut from 2 to 12, resize to 640x360, speed up by 2x, fade in, fade out, reduce volume by 30%');
++    assert.deepEqual(parser.describeRenderRules(plan), [
++      'start at 2s', 'keep 10s', 'resize to 640x360', 'speed 2x', 'fade in over 1s', 'fade out over 1s', 'volume at 70%',
++    ]);
++    assert.deepEqual(parser.describeRenderRules(buildFFmpegRenderPlan('boost volume by 2 dB')), ['volume +2dB']);
++    assert.deepEqual(parser.describeRenderRules(buildFFmpegRenderPlan('make it more cinematic')), []);
++  });
++
++  it('reports a plan with no render rule', () => {
++    assert.match(problem('make it more cinematic', withAudio) ?? '', /no render rule/i);
++  });
++
++  it('reports a volume change on a source without audio', () => {
++    assert.match(problem('make it louder', { durationSec: 20, hasAudio: false, hasVideo: true }) ?? '', /no audio/i);
++  });
++
++  it('reports a fade-out when the duration cannot be determined', () => {
++    assert.match(problem('fade out', { durationSec: null, hasAudio: true, hasVideo: true }) ?? '', /fade out.*duration/i);
++    assert.match(problem('trim to 5 seconds and fade out', { durationSec: null, hasAudio: true, hasVideo: true }) ?? '', /fade out.*duration/i);
++  });
++
++  it('reports a trim that starts at or beyond the end of the source', () => {
++    assert.match(problem('trim the first 30 seconds', withAudio) ?? '', /beyond the end/i);
++  });
++
++  it('reports a trimmed start when the duration cannot be determined', () => {
++    assert.match(problem('trim the first 3 seconds', { durationSec: null, hasAudio: true, hasVideo: true }) ?? '', /trim.*duration/i);
++  });
++
++  it('accepts applicable rules', () => {
++    assert.equal(problem('fade in and fade out, make it louder', withAudio), null);
++    assert.equal(problem('speed up by 2x', { durationSec: 20, hasAudio: false, hasVideo: true }), null);
++  });
++});
++
++describe('FFmpeg worker render path', () => {
++  async function render(
++    t: TestContext,
++    instruction: string,
++    source: 'silent-video' | 'empty-file' | 'directory' | 'audio-only' | 'audio-with-cover-art' | 'video-with-cover-art',
++    asset: { kind?: string; storageBackend?: string } = {},
++  ) {
++    const directory = await mkdtemp(path.join(tmpdir(), 'ai-lab-render-'));
++    const previousCwd = process.cwd();
++    // The renderer writes to ./outputs, so run from the temporary directory.
++    process.chdir(directory);
++    t.after(async () => {
++      process.chdir(previousCwd);
++      await rm(directory, { recursive: true, force: true });
++    });
++    const clip = path.join(directory, 'clip.mp4');
++    const ffmpeg = (...args: string[]) => promisify(execFile)('ffmpeg', ['-hide_banner', '-loglevel', 'error', ...args]);
++    if (source === 'audio-only' || source === 'audio-with-cover-art' || source === 'video-with-cover-art') {
++      const sound = path.join(directory, 'sound.m4a');
++      const cover = path.join(directory, 'cover.png');
++      await ffmpeg('-f', 'lavfi', '-i', 'sine=duration=1', '-c:a', 'aac', sound);
++      await ffmpeg('-f', 'lavfi', '-i', 'color=red:size=1280x720', '-frames:v', '1', cover);
++      if (source === 'audio-only') {
++        await ffmpeg('-i', sound, '-c', 'copy', clip);
++      } else if (source === 'audio-with-cover-art') {
++        await ffmpeg('-i', sound, '-i', cover, '-map', '0', '-map', '1', '-c', 'copy', '-disposition:v:0', 'attached_pic', clip);
++      } else {
++        const moving = path.join(directory, 'moving.mp4');
++        await ffmpeg('-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=10:duration=1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', moving);
++        // The real video is smaller than the cover and not marked default.
++        await ffmpeg(
++          '-i', sound, '-i', moving, '-i', cover, '-map', '0', '-map', '1', '-map', '2', '-c', 'copy',
++          '-disposition:v:0', '0', '-disposition:v:1', 'attached_pic', clip,
++        );
++      }
++    } else if (source === 'silent-video') {
++      await promisify(execFile)('ffmpeg', [
++        '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=10:duration=1',
++        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clip,
++      ]);
++    } else if (source === 'empty-file') {
++      await writeFile(clip, '');
++    } else {
++      await mkdir(clip);
++    }
++    const worker = new SimulatedWorkerAdapter({ assetRoot: directory, ffmpegRenderingEnabled: true });
++    return worker.executeJob(await worker.allocateWorker('job-1'), {
++      schemaVersion: '1',
++      jobId: 'job-1',
++      jobType: 'edit',
++      idempotencyKey: 'job-1',
++      inputAssets: [{ assetId: 'a', kind: 'original_video', storageBackend: 'local_fs', storageRef: 'clip.mp4', contentHash: 'x', ...asset }],
++      requiredCapabilities: [],
++      requiredSoftware: [],
++      stagesToRun: ['render_preview'],
++      instructions: { instruction },
++      outputDestination: { projectId: 'p', storageBackend: 'local_fs', basePrefix: 'p' },
++      checkpoint: null,
++      executionLimits: { maxDurationSeconds: 60, maxOutputBytes: 10_000_000 },
++    });
++  }
++
++  it('fails the job instead of re-encoding when there is no render rule', async (t) => {
++    const result = await render(t, 'make it more cinematic', 'silent-video');
++    assert.equal(result.status, 'failed');
++    assert.match(result.error?.message ?? '', /no render rule/i);
++    assert.equal(result.producedAssets.length, 0);
++  });
++
++  it('fails the job when a volume change targets a source without audio', async (t) => {
++    const result = await render(t, 'make it louder', 'silent-video');
++    assert.equal(result.status, 'failed');
++    assert.match(result.error?.message ?? '', /no audio/i);
++  });
++
++  it('still renders an applicable rule', async (t) => {
++    const result = await render(t, 'resize to 160x120', 'silent-video');
++    assert.equal(result.status, 'completed');
++    assert.equal(result.producedAssets[0]?.kind, 'preview_video');
++  });
++
++  for (const source of ['audio-only', 'audio-with-cover-art'] as const) {
++    it(`fails the job when the source has no video stream (${source})`, async (t) => {
++      const result = await render(t, 'resize to 160x120, fade in', source);
++      assert.equal(result.status, 'failed');
++      assert.match(result.error?.message ?? '', /no video stream/i);
++      assert.equal(result.producedAssets.length, 0);
++    });
++  }
++
++  it('renders the real video stream, not the cover art beside it', async (t) => {
++    const result = await render(t, 'resize to 160x120', 'video-with-cover-art');
++    assert.equal(result.status, 'completed');
++    const output = path.join(process.cwd(), 'outputs', 'job-1.mp4');
++    const { stdout } = await promisify(execFile)('ffprobe', [
++      '-v', 'error', '-select_streams', 'v', '-count_frames',
++      '-show_entries', 'stream=width,height,nb_read_frames', '-of', 'csv=p=0', output,
++    ]);
++    assert.equal(stdout.trim(), '160,120,10');
++  });
++
++  it('fails the job when the source cannot be probed', async (t) => {
++    const bin = await mkdtemp(path.join(tmpdir(), 'broken-ffprobe-'));
++    await writeFile(path.join(bin, 'ffprobe'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
++    const previousPath = process.env.PATH;
++    process.env.PATH = `${bin}${path.delimiter}${previousPath ?? ''}`;
++    t.after(async () => {
++      process.env.PATH = previousPath;
++      await rm(bin, { recursive: true, force: true });
++    });
++    const result = await render(t, 'resize to 160x120', 'silent-video');
++    assert.equal(result.status, 'failed');
++    assert.match(result.error?.message ?? '', /no video stream/i);
++    assert.equal(result.producedAssets.length, 0);
++  });
++
++  const unusableSources = [
++    { name: 'the source file is empty', source: 'empty-file', asset: {} },
++    { name: 'the source is not a file', source: 'directory', asset: {} },
++    { name: 'the source is not stored locally', source: 'silent-video', asset: { storageBackend: 'drive' } },
++    { name: 'there is no original video', source: 'silent-video', asset: { kind: 'reference_video' } },
++  ] as const;
++
++  for (const { name, source, asset } of unusableSources) {
++    it(`fails the job instead of simulating a render when ${name}`, async (t) => {
++      const result = await render(t, 'fade in', source, asset);
++      assert.equal(result.status, 'failed');
++      assert.match(result.error?.message ?? '', /local video source/i);
++      assert.equal(result.producedAssets.length, 0);
++    });
++  }
++
++  // Each source is built from streams of different lengths; `luma` lists the average brightness of every output frame.
++  async function renderStreams(t: TestContext, instruction: string, build: string[], fileName = 'clip.mp4') {
++    const directory = await mkdtemp(path.join(tmpdir(), 'ai-lab-timing-'));
++    const previousCwd = process.cwd();
++    process.chdir(directory);
++    t.after(async () => {
++      process.chdir(previousCwd);
++      await rm(directory, { recursive: true, force: true });
++    });
++    await promisify(execFile)('ffmpeg', ['-hide_banner', '-loglevel', 'error', ...build, path.join(directory, fileName)]);
++    const worker = new SimulatedWorkerAdapter({ assetRoot: directory, ffmpegRenderingEnabled: true });
++    const result = await worker.executeJob(await worker.allocateWorker('job-1'), {
++      schemaVersion: '1',
++      jobId: 'job-1',
++      jobType: 'edit',
++      idempotencyKey: 'job-1',
++      inputAssets: [{ assetId: 'a', kind: 'original_video', storageBackend: 'local_fs', storageRef: fileName, contentHash: 'x' }],
++      requiredCapabilities: [],
++      requiredSoftware: [],
++      stagesToRun: ['render_preview'],
++      instructions: { instruction },
++      outputDestination: { projectId: 'p', storageBackend: 'local_fs', basePrefix: 'p' },
++      checkpoint: null,
++      executionLimits: { maxDurationSeconds: 60, maxOutputBytes: 10_000_000 },
++    });
++    let luma: number[] = [];
++    if (result.status === 'completed') {
++      const { stdout } = await promisify(execFile)('ffmpeg', [
++        '-hide_banner', '-loglevel', 'error', '-i', path.join('outputs', 'job-1.mp4'),
++        '-vf', 'scale=1:1:flags=area,format=gray', '-fps_mode', 'passthrough', '-f', 'rawvideo', '-',
++      ], { encoding: 'buffer' });
++      luma = [...stdout];
++    }
++    return { result, luma, outputs: await readdir('outputs') };
++  }
++
++  const video = (seconds: number) => ['-f', 'lavfi', '-i', `color=white:size=320x240:rate=10:duration=${seconds}`];
++  const audio = (seconds: number) => ['-f', 'lavfi', '-i', `sine=duration=${seconds}`];
++  const encode = ['-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac'];
++  const longAudio = [...video(2), ...audio(10), ...encode];
++
++  function assertFadesOut(luma: number[], frames: number): void {
++    // FFmpeg rounds a sped-up clip to the source frame rate, which can add up to two frames.
++    assert.ok(Math.abs(luma.length - frames) <= 2, `${luma.length} frames, expected ${frames}`);
++    assert.ok(luma[0]! > 200, `first frame ${luma[0]}`);
++    assert.ok(luma.at(-1)! < 80, `last frame ${luma.at(-1)}`);
++    // Fading only at the end: the middle is still at full brightness.
++    assert.ok(luma[Math.floor(frames / 2) - 1]! > 200, `frames ${luma.join(',')}`);
++  }
++
++  it('fails a trim past the end of the video even when the audio is longer', async (t) => {
++    const { result, outputs } = await renderStreams(t, 'trim the first 5 seconds, resize to 160x120', longAudio);
++    assert.equal(result.status, 'failed');
++    assert.match(result.error?.message ?? '', /beyond the end/i);
++    assert.deepEqual(outputs, []);
++  });
++
++  it('fails and leaves no file when the render contains no video frame', async (t) => {
++    const { result, outputs } = await renderStreams(t, 'trim the first 1.99 seconds, resize to 160x120', [...video(2), ...encode]);
++    assert.equal(result.status, 'failed');
++    assert.match(result.error?.message ?? '', /no video frame/i);
++    assert.equal(result.producedAssets.length, 0);
++    assert.deepEqual(outputs, []);
++  });
++
++  it('fails a volume change when the trimmed part has no audio left', async (t) => {
++    const { result, outputs } = await renderStreams(t, 'trim the first 2 seconds, make it louder', [...video(3), ...audio(1), ...encode]);
++    assert.equal(result.status, 'failed');
++    assert.match(result.error?.message ?? '', /no audio/i);
++    assert.deepEqual(outputs, []);
++  });
++
++  async function meanVolume(file: string): Promise<number> {
++    const { stderr } = await promisify(execFile)('ffmpeg', ['-hide_banner', '-i', file, '-vn', '-af', 'volumedetect', '-f', 'null', '-']);
++    return Number(/mean_volume: (-?[\d.]+) dB/.exec(stderr)?.[1]);
++  }
++
++  for (const file of ['clip.mp4', 'clip.mkv']) {
++    for (const trim of ['', 'trim the first 1 seconds, ']) {
++      it(`changes the volume of a normal video (${file}, ${trim ? 'trimmed' : 'untrimmed'})`, async (t) => {
++        const { result } = await renderStreams(t, `${trim}reduce volume by 50%`, [...video(3), ...audio(3), ...encode], file);
++        assert.equal(result.status, 'completed', result.error?.message);
++        const change = await meanVolume(path.join('outputs', 'job-1.mp4')) - await meanVolume(file);
++        assert.ok(Math.abs(change + 6) < 1, `volume changed by ${change} dB`);
++      });
++    }
++  }
++
++  const fadeOuts = [
++    { name: 'the audio is longer than the video', instruction: 'fade out', build: longAudio, file: 'clip.mp4', frames: 20 },
++    { name: 'the container stores no stream duration', instruction: 'fade out', build: longAudio, file: 'clip.mkv', frames: 20 },
++    { name: 'the requested trim is longer than the video', instruction: 'trim to 5 seconds, fade out', build: longAudio, file: 'clip.mp4', frames: 20 },
++    { name: 'the clip is trimmed and slowed down', instruction: 'cut from 0 to 2, slow down by 2x, fade out', build: [...video(4), ...encode], file: 'clip.mp4', frames: 40 },
++    { name: 'the clip is trimmed and sped up', instruction: 'cut from 0 to 4, speed up by 2x, fade out', build: [...video(8), ...encode], file: 'clip.mp4', frames: 20 },
++  ];
++  for (const { name, instruction, build, file, frames } of fadeOuts) {
++    it(`fades out at the end of the video when ${name}`, async (t) => {
++      const { result, luma } = await renderStreams(t, instruction, build, file);
++      assert.equal(result.status, 'completed', result.error?.message);
++      assertFadesOut(luma, frames);
++    });
++  }
++
++  it('fades in from the first video frame when the video starts after the audio', async (t) => {
++    const { result, luma } = await renderStreams(t, 'fade in', [...audio(5), '-itsoffset', '3', ...video(2), '-map', '0', '-map', '1', '-fps_mode', 'passthrough', ...encode]);
++    assert.equal(result.status, 'completed', result.error?.message);
++    // Frames at 3.0s-4.9s: dark at first, bright once the one-second fade is over.
++    assert.ok(luma.at(-20)! < 80, `frames ${luma.join(',')}`);
++    assert.ok(luma.at(-1)! > 200, `frames ${luma.join(',')}`);
++  });
++});
+diff --git a/tests/unit/interactive-cli.test.ts b/tests/unit/interactive-cli.test.ts
+index 140b153..4da6978 100644
+--- a/tests/unit/interactive-cli.test.ts
++++ b/tests/unit/interactive-cli.test.ts
+@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
+ import { join } from 'node:path';
+ import { Readable, Writable } from 'node:stream';
+ import { describe, it } from 'node:test';
+-import type { AILabPlatform } from '../../src/index.ts';
++import { createAILabPlatform, type AILabPlatform } from '../../src/index.ts';
+ import { runInteractiveEditor } from '../../src/interactive-cli.ts';
+ 
+ describe('interactive editor CLI', () => {
+@@ -67,7 +67,7 @@ describe('interactive editor CLI', () => {
+       qualityAssurance: { runQualityAssurance: async () => report },
+       shutdown: () => {},
+     } as unknown as AILabPlatform;
+-    const input = Readable.from(['project sample\n', 'edit slow cuts\n', 'signoff\n', 'qa\n', 'signoff\n', 'exit\n']);
++    const input = Readable.from(['project sample\n', 'edit fade in\n', 'signoff\n', 'qa\n', 'signoff\n', 'exit\n']);
+     const out = new Writable({
+       write(chunk: Buffer | string, _encoding, callback) {
+         output.push(chunk.toString());
+@@ -123,7 +123,7 @@ describe('interactive editor CLI', () => {
+         callback();
+       },
+     });
+-    const input = Readable.from(['project sample\n', 'approval\n', 'next\n', 'signoff\n', 'edit slow cuts\n', 'approval\n', 'next\n', 'signoff\n', 'exit\n']);
++    const input = Readable.from(['project sample\n', 'approval\n', 'next\n', 'signoff\n', 'edit fade in\n', 'approval\n', 'next\n', 'signoff\n', 'exit\n']);
+ 
+     await runInteractiveEditor(fakePlatform, { input, output: out });
+ 
+@@ -178,7 +178,7 @@ describe('interactive editor CLI', () => {
+         callback();
+       },
+     });
+-    const input = Readable.from(['project sample\n', 'edit slow cuts\n', 'qa\n', 'signoff\n', 'exit\n']);
++    const input = Readable.from(['project sample\n', 'edit fade in\n', 'qa\n', 'signoff\n', 'exit\n']);
+ 
+     await runInteractiveEditor(fakePlatform, { input, output: out });
+ 
+@@ -223,7 +223,7 @@ describe('interactive editor CLI', () => {
+       'project sample\n',
+       `load "${firstPath}"\n`,
+       `load "${secondPath}"\n`,
+-      'edit slow cuts\n',
++      'edit fade in\n',
+       'exit\n',
+     ]);
+     const out = new Writable({
+@@ -236,4 +236,75 @@ describe('interactive editor CLI', () => {
+ 
+     assert.deepEqual(jobSources, [['second.mp4']]);
+   });
++
++  async function runEdits(lines: string[]): Promise<{ transcript: string; calls: string[] }> {
++    let transcript = '';
++    const calls: string[] = [];
++    const fakePlatform = {
++      styleIntelligence: { listProfiles: () => [{ id: 'style-1' }] },
++      resourceManager: { getSystemMode: () => 'SLEEP' },
++      registry: { listProjectAssets: (_projectId: string, kind: string) => (kind === 'original_video' ? [{ id: 'source-1' }] : []) },
++      appInterface: {
++        submitInstruction: async () => {
++          calls.push('submitInstruction');
++          return { style: { appliedRules: [] }, styleProfile: { id: 'style-1' } };
++        },
++        startEditingJob: async () => {
++          calls.push('startEditingJob');
++          return { job: { id: 'job-1', state: 'AWAITING_APPROVAL' }, dispatch: {}, deduplicated: false };
++        },
++        beginApproval: async () => ({ id: 'approval-1', currentStep: 'review_preview' }),
++      },
++      shutdown: () => {},
++    } as unknown as AILabPlatform;
++    const out = new Writable({
++      write(chunk: Buffer | string, _encoding, callback) {
++        transcript += chunk.toString();
++        callback();
++      },
++    });
++    await runInteractiveEditor(fakePlatform, { input: Readable.from(['project sample\n', ...lines, 'exit\n']), output: out });
++    return { transcript, calls };
++  }
++
++  for (const line of ['edit make it more cinematic', 'make it more cinematic']) {
++    it(`rejects "${line}" before anything is persisted or queued`, async () => {
++      const { transcript, calls } = await runEdits([`${line}\n`]);
++
++      assert.deepEqual(calls, []);
++      assert.match(transcript, /Instruction not recognised/);
++      assert.match(transcript, /Supported edits:.*trim.*resize.*speed.*fade.*volume/i);
++    });
++  }
++
++  it('prints the render rules applied after a successful edit', async () => {
++    const { transcript, calls } = await runEdits(['edit resize to 640x360 and fade in\n']);
++
++    assert.deepEqual(calls, ['submitInstruction', 'startEditingJob']);
++    assert.match(transcript, /Render rules applied: resize to 640x360; fade in over 1s\./);
++  });
++
++  it('does not report a render or start a review for an empty source video', async (t) => {
++    const directory = await fs.mkdtemp(join(tmpdir(), 'ai-lab-cli-'));
++    t.after(() => fs.rm(directory, { recursive: true, force: true }));
++    const emptyPath = join(directory, 'empty.mp4');
++    await fs.writeFile(emptyPath, '');
++    const platform = createAILabPlatform({
++      envMap: { AI_LAB_ENV: 'test', AI_LAB_DATA_DIR: directory, AI_LAB_DB_PATH: ':memory:' },
++      logSink: () => {},
++    });
++    let transcript = '';
++    const out = new Writable({
++      write(chunk: Buffer | string, _encoding, callback) {
++        transcript += chunk.toString();
++        callback();
++      },
++    });
++    const input = Readable.from(['project sample\n', `load "${emptyPath}"\n`, 'edit fade in\n', 'exit\n']);
++
++    await runInteractiveEditor(platform, { input, output: out });
++
++    assert.doesNotMatch(transcript, /Render rules applied|AWAITING_APPROVAL/, transcript);
++    assert.match(transcript, /Local ffmpeg render failed: .*local video source/i, transcript);
++  });
+ });

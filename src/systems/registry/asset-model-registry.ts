@@ -129,13 +129,20 @@ export class AssetAndModelRegistry {
     let sizeBytes = input.sizeBytes ?? 0;
     let contentHash = input.contentHash ?? '';
 
+    // Set once this call starts writing a new export file, so a failure can remove it again.
+    let newExportRef: string | null = null;
     if (input.content) {
-      if (input.kind === 'original_video' && (await this.storage.exists(storageRef))) {
-        throw new SecurityViolationError('Refusing to overwrite an existing original asset', {
+      const writeOnce = input.kind === 'original_video' || input.kind === 'final_export';
+      if (writeOnce && (await this.storage.exists(storageRef))) {
+        throw new SecurityViolationError(`Refusing to overwrite an existing ${input.kind} asset`, {
           storageRef,
         });
       }
-      const receipt = await this.storage.put(storageRef, input.content);
+      if (input.kind === 'final_export') newExportRef = storageRef;
+      const receipt = await this.storage.put(storageRef, input.content).catch(async (error: unknown) => {
+        if (newExportRef) await this.storage.delete(newExportRef);
+        throw error;
+      });
       storageBackend = receipt.storageBackend;
       storageRef = receipt.storageRef;
       sizeBytes = receipt.sizeBytes;
@@ -162,29 +169,34 @@ export class AssetAndModelRegistry {
       createdAt: nowIso(),
     };
 
-    this.db
-      .prepare(
-        `INSERT INTO assets (
-          id, schema_version, project_id, kind, version,
-          storage_backend, storage_ref, mime_type, size_bytes, content_hash,
-          parent_asset_id, metadata_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        record.id,
-        record.schemaVersion,
-        record.projectId,
-        record.kind,
-        record.version,
-        record.storageBackend,
-        record.storageRef,
-        record.mimeType,
-        record.sizeBytes,
-        record.contentHash,
-        record.parentAssetId,
-        JSON.stringify(record.metadata),
-        record.createdAt,
-      );
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO assets (
+            id, schema_version, project_id, kind, version,
+            storage_backend, storage_ref, mime_type, size_bytes, content_hash,
+            parent_asset_id, metadata_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          record.id,
+          record.schemaVersion,
+          record.projectId,
+          record.kind,
+          record.version,
+          record.storageBackend,
+          record.storageRef,
+          record.mimeType,
+          record.sizeBytes,
+          record.contentHash,
+          record.parentAssetId,
+          JSON.stringify(record.metadata),
+          record.createdAt,
+        );
+    } catch (error) {
+      if (newExportRef) await this.storage.delete(newExportRef);
+      throw error;
+    }
 
     this.auditLog.record({
       category: 'registry',

@@ -43,6 +43,8 @@ export interface ApprovalState {
   id: string;
   schemaVersion: string;
   projectId: string;
+  /** The only job this approval can sign off. Absent on rows written before approvals were job-scoped. */
+  jobId?: string;
   currentStep: ApprovalStep;
   status: ApprovalStatus;
   steps: Record<ApprovalStep, StepState>;
@@ -87,6 +89,7 @@ export interface ApprovalTransitionRecord {
 
 export interface InitiateApprovalInput {
   projectId: string;
+  jobId?: string;
   qaErrorPolicy?: QAErrorPolicy;
   actor: string;
   initialComment?: string;

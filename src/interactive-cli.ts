@@ -29,7 +29,7 @@ function showHelp(write: (line: string) => void): void {
   write('  load <video-path>        Register a local video in the active project (or create one)');
   write('  edit <instruction>       Apply a natural-language instruction and queue a preview job');
   write('  preview                  List preview assets for the active project');
-  write('  qa                       Inspect the latest System 9 QA report');
+  write('  qa                       Inspect the active job\'s latest System 9 QA report');
   write('  approval                 Show all seven System 10 approval steps');
   write('  next                     Advance one human review step');
   write('  signoff                  Explicitly approve the export and complete its job');
@@ -142,8 +142,9 @@ export async function runInteractiveEditor(
             write('Sign off or finish reviewing the current job before starting another edit.');
             continue;
           }
-          const sources = platform.registry.listProjectAssets(projectId, 'original_video');
-          if (sources.length === 0) {
+          // Originals are listed oldest version first, so the last one is the most recently loaded.
+          const source = platform.registry.listProjectAssets(projectId, 'original_video').at(-1);
+          if (!source) {
             write('Load a local video into this project before editing.');
             continue;
           }
@@ -159,7 +160,7 @@ export async function runInteractiveEditor(
             projectId,
             actor: 'interactive-user',
             styleProfileId,
-            sourceAssetIds: sources.map((asset) => asset.id),
+            sourceAssetIds: [source.id],
             instruction,
             idempotencyKey: `${projectId}-${randomUUID()}`,
           });
@@ -170,15 +171,16 @@ export async function runInteractiveEditor(
             continue;
           }
           qaReviewedReportId = undefined;
-          const previewAssets = platform.registry.listProjectAssets(projectId, 'preview_video');
-          const qaAssetId = previewAssets.at(-1)?.id;
+          const qaAssetId = platform.registry.listProjectAssets(projectId, 'preview_video')
+            .filter((asset) => asset.metadata.jobId === activeJobId)
+            .at(-1)?.id;
           if (qaAssetId) {
             const report = await platform.qualityAssurance.runQualityAssurance({ projectId, targetAssetId: qaAssetId });
             write(`System 9 report ${report.id}: ${report.overallSeverity} (${report.summary.errors} errors, ${report.summary.warnings} warnings).`);
           } else {
             write('No rendered output was produced, so a QA report could not be created.');
           }
-          const approval = await platform.appInterface.beginApproval({ projectId, actor: 'interactive-user', qaErrorPolicy: 'block' });
+          const approval = await platform.appInterface.beginApproval({ projectId, jobId: activeJobId, actor: 'interactive-user', qaErrorPolicy: 'block' });
           write(`System 10 approval ${approval.id} is at ${approval.currentStep}; no sign-off was performed.`);
         } else if (command === 'preview' && !argument) {
           if (!projectId) {
@@ -193,10 +195,10 @@ export async function runInteractiveEditor(
             write('Set or load a project first.');
             continue;
           }
-          const reports = platform.appInterface.getReviewSnapshot(projectId).qaReports;
+          const reports = platform.appInterface.getReviewSnapshot(projectId, activeJobId).qaReports;
           const latest = reports[0];
           if (!latest) {
-            write('No QA report exists for this project yet.');
+            write(`No QA report exists for ${activeJobId ? 'the active job' : 'this project'} yet.`);
             continue;
           }
           write(`QA ${latest.id}: ${latest.overallSeverity} — ${latest.summary.errors} errors, ${latest.summary.warnings} warnings, ${latest.summary.passed} passed.`);
@@ -207,9 +209,9 @@ export async function runInteractiveEditor(
             write('Set or load a project first.');
             continue;
           }
-          const approval = platform.appInterface.getReviewSnapshot(projectId).approval;
+          const approval = platform.appInterface.getReviewSnapshot(projectId, activeJobId).approval;
           if (!approval) {
-            write('No approval workflow exists for this project.');
+            write('No approval workflow exists for the active job.');
             continue;
           }
           write(`Approval ${approval.id}: ${approval.status}; current step ${approval.currentStep}.`);
@@ -219,9 +221,9 @@ export async function runInteractiveEditor(
             write('Set or load a project first.');
             continue;
           }
-          const approval = platform.appInterface.getReviewSnapshot(projectId).approval;
+          const approval = platform.appInterface.getReviewSnapshot(projectId, activeJobId).approval;
           if (!approval) {
-            write('No approval workflow exists. Run an edit first.');
+            write('No approval workflow exists for the active job. Run an edit first.');
             continue;
           }
           if (approval.currentStep === 'review_qa_report') {
@@ -245,12 +247,12 @@ export async function runInteractiveEditor(
             write('No active job is available for sign-off.');
             continue;
           }
-          const approval = platform.appInterface.getReviewSnapshot(projectId).approval;
+          const approval = platform.appInterface.getReviewSnapshot(projectId, activeJobId).approval;
           if (!approval || approval.currentStep !== 'review_qa_report') {
             write('Complete the human approval steps through review_qa_report before sign-off.');
             continue;
           }
-          const latestReport = platform.appInterface.getReviewSnapshot(projectId).qaReports[0];
+          const latestReport = platform.appInterface.getReviewSnapshot(projectId, activeJobId).qaReports[0];
           const reviewedWarnings = latestReport !== undefined
             && latestReport.id === qaReviewedReportId
             && latestReport.summary.errors === 0

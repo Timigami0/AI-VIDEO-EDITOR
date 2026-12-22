@@ -685,6 +685,79 @@ describe('Approval Workflow System', () => {
     });
   });
 
+  describe('QA job scoping', () => {
+    let clock = 0;
+
+    async function addPreview(jobId: string, projectId = 'scoped', kind: 'preview_video' | 'intermediate_render' = 'preview_video') {
+      return registry.registerAsset({
+        projectId, kind, fileName: 'render.mp4', mimeType: 'video/mp4',
+        storageRef: `test/${jobId}.mp4`, contentHash: 'hash', metadata: { jobId },
+      });
+    }
+
+    /** Each call is newer than the one before, so the last seeded report is the project's latest. */
+    function addReport(targetAssetId: string, errors: number, warnings = 0): void {
+      clock += 1;
+      seedQAReport(`unused-${clock}`, 'pass', { errors: 0, warnings: 0, passed: 1 });
+      db.prepare('UPDATE quality_reports SET project_id = ?, target_asset_id = ?, summary_json = ?, overall_severity = ?, created_at = ? WHERE id = ?')
+        .run('scoped', targetAssetId, JSON.stringify({ errors, warnings, passed: 5 }),
+          errors > 0 ? 'error' : warnings > 0 ? 'warning' : 'pass', new Date(clock * 1000).toISOString(), `qa-unused-${clock}`);
+    }
+
+    async function reviewed(jobId: string, qaErrorPolicy: 'block' | 'ignore' = 'block'): Promise<string> {
+      const { id } = await approvalService.initiateApproval({ projectId: 'scoped', jobId, actor: 'editor', qaErrorPolicy });
+      for (const toStep of APPROVAL_STEPS.slice(1, 6)) {
+        assert.ok((await approvalService.transition({ approvalId: id, toStep, actor: 'editor' })).success);
+      }
+      return id;
+    }
+
+    /** Both routes to approve_final_export must refuse and leave the approval where it was. */
+    async function assertBlocked(approvalId: string, reason: RegExp): Promise<void> {
+      for (const result of [
+        await approvalService.transition({ approvalId, toStep: 'approve_final_export', actor: 'editor' }),
+        await approvalService.finalizeExport(approvalId, 'editor', { allowQAWarnings: true }),
+      ]) {
+        assert.equal(result.success, false);
+        assert.match(result.error ?? '', reason);
+      }
+      assert.equal(approvalService.getApproval(approvalId)?.currentStep, 'review_qa_report');
+    }
+
+    it("does not let another job's clean report hide this job's errors", async () => {
+      addReport((await addPreview('job-a')).id, 2);
+      addReport((await addPreview('job-b')).id, 0);
+      await assertBlocked(await reviewed('job-a'), /QA report has 2 error/);
+    });
+
+    it("does not let another job's clean report stand in for a missing one", async () => {
+      await addPreview('job-a');
+      addReport((await addPreview('job-b')).id, 0);
+      await assertBlocked(await reviewed('job-a'), /No QA report found/);
+    });
+
+    for (const [name, errors, warnings] of [['errors', 1, 0], ['warnings', 0, 3]] as const) {
+      it(`does not let another job's ${name} block a clean job`, async () => {
+        addReport((await addPreview('job-a')).id, 0);
+        addReport((await addPreview('job-b')).id, errors, warnings);
+        const result = await approvalService.finalizeExport(await reviewed('job-a'), 'editor');
+        assert.ok(result.success, result.error);
+      });
+    }
+
+    it("counts only reports on the job's own preview_video in the same project", async () => {
+      addReport((await addPreview('job-a', 'scoped', 'intermediate_render')).id, 0);
+      addReport((await addPreview('job-a', 'elsewhere')).id, 0);
+      addReport('asset-unknown', 0);
+      await assertBlocked(await reviewed('job-a'), /No QA report found/);
+    });
+
+    it("still honours the 'ignore' policy when the job has no report", async () => {
+      const result = await approvalService.finalizeExport(await reviewed('job-a', 'ignore'), 'editor');
+      assert.ok(result.success, result.error);
+    });
+  });
+
   describe('Feedback', () => {
     it('records feedback on a step', async () => {
       const approval = await initiateTestApproval(approvalService);
@@ -783,6 +856,39 @@ describe('Approval Workflow System', () => {
       assert.equal(currentApproval.status, 'in_progress');
       assert.equal(currentApproval.steps.review_editing_plan.status, 'completed');
       assert.equal(currentApproval.steps.select_style.status, 'in_progress');
+    });
+  });
+
+  describe('Job binding', () => {
+    it('persists the job id and looks approvals up by job', async () => {
+      const first = await approvalService.initiateApproval({ projectId: 'bound', jobId: 'job-a', actor: 'editor' });
+      const second = await approvalService.initiateApproval({ projectId: 'bound', jobId: 'job-b', actor: 'editor' });
+      assert.equal(approvalService.getApproval(first.id)?.jobId, 'job-a');
+      assert.equal(approvalService.getApprovalByJob('job-a')?.id, first.id);
+      assert.equal(approvalService.getApprovalByJob('job-b')?.id, second.id);
+      assert.equal(approvalService.getApprovalByJob('job-c'), null);
+    });
+
+    it('adds the job column to an existing table and leaves old rows unbound', async () => {
+      db.exec(`DROP TABLE approval_transitions; DROP TABLE approvals;
+        CREATE TABLE approvals (
+          id TEXT PRIMARY KEY, schema_version TEXT NOT NULL, project_id TEXT NOT NULL,
+          current_step TEXT NOT NULL, status TEXT NOT NULL, steps_json TEXT NOT NULL,
+          qa_error_policy TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        )`);
+      db.prepare('INSERT INTO approvals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        'appr-old', '1', 'legacy', 'review_qa_report', 'in_progress', JSON.stringify(createInitialStepState()),
+        'block', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z',
+      );
+
+      const upgraded = createTestApprovalService();
+      createTestApprovalService(); // a second start must not try to add the column again
+
+      const old = upgraded.getApproval('appr-old');
+      assert.equal(old?.currentStep, 'review_qa_report');
+      assert.equal(old?.jobId, undefined);
+      const added = await upgraded.initiateApproval({ projectId: 'legacy', jobId: 'job-new', actor: 'editor' });
+      assert.equal(upgraded.getApprovalByJob('job-new')?.id, added.id);
     });
   });
 
