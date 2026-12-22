@@ -10,13 +10,14 @@ Found by reading the code on 2026-12-22; not yet reproduced.
 `src/systems/cloud-workers/simulated-worker.ts` returns the rendered file as `contentBase64`.
 Node's maximum string length (about 512 MiB of characters) caps this at roughly 400 MB of video.
 
-## CARD-003: BLOCKED after two Checker rejections (not merged)
-Unmerged work is in `tasks/blocked/CARD-003.patch` (apply with `git apply`). It passed 153/153 tests but was rejected.
+## CARD-003: BLOCKED after a third Checker rejection (not merged)
+Unmerged work is in `tasks/blocked/CARD-003.patch` (apply with `git apply`). It passed 173/173 tests but was rejected.
 
-- Rejection 1 (fixed in the patch): an empty source skipped FFmpeg, yet the CLI printed "Render rules applied".
-- Rejection 2 (open): an audio-only file with a video extension gets "Render rules applied" for resize and fade
-  rules that never ran. `probeMedia` does not check for a video stream. Suggested fix: reject a source with no
-  video stream (cover art does not count) and add a test.
+- Fixed in the patch: false "Render rules applied" for an empty source and for an audio-only source.
+- Open (reproduced by the Checker): the trim guard and fade-out timing use the file duration, not the video stream duration.
+  With 2s of video and 10s of audio, "trim the first 5 seconds, resize" outputs no video, and "fade out" never fades.
+  Trimming from 1.99s of a 2s clip produces a file with no streams. All still print "Render rules applied".
+- Suggested: use the video stream duration, and fail the job if the output has no video frame.
 
 On this branch, unrecognised instructions therefore still re-encode the video unchanged.
 

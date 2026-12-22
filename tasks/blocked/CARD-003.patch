@@ -1,5 +1,5 @@
 diff --git a/src/interactive-cli.ts b/src/interactive-cli.ts
-index c5908c7..f5fe90c 100644
+index ed05e9a..13c9c12 100644
 --- a/src/interactive-cli.ts
 +++ b/src/interactive-cli.ts
 @@ -4,6 +4,7 @@ import { createInterface } from 'node:readline/promises';
@@ -43,10 +43,19 @@ index c5908c7..f5fe90c 100644
            const previewAssets = platform.registry.listProjectAssets(projectId, 'preview_video');
            const qaAssetId = previewAssets.at(-1)?.id;
 diff --git a/src/systems/cloud-workers/ffmpeg-instruction-parser.ts b/src/systems/cloud-workers/ffmpeg-instruction-parser.ts
-index 14b2c54..3206f77 100644
+index 14b2c54..54c3823 100644
 --- a/src/systems/cloud-workers/ffmpeg-instruction-parser.ts
 +++ b/src/systems/cloud-workers/ffmpeg-instruction-parser.ts
-@@ -321,3 +321,36 @@ export function buildFFmpegArgs(context: FFmpegArgsContext): string[] {
+@@ -24,6 +24,8 @@ export interface FFmpegMediaInfo {
+   durationSec: number | null;
+   /** Whether the source contains an audio stream. */
+   hasAudio: boolean;
++  /** Whether the source contains a real video stream; attached cover art does not count. */
++  hasVideo: boolean;
+ }
+ 
+ export interface FFmpegArgsContext {
+@@ -321,3 +323,38 @@ export function buildFFmpegArgs(context: FFmpegArgsContext): string[] {
    );
    return args;
  }
@@ -71,6 +80,8 @@ index 14b2c54..3206f77 100644
 +/** Why a plan cannot be rendered against this source, or `null` when every rule can be applied. */
 +export function findRenderPlanProblem(plan: FFmpegRenderPlan, media: FFmpegMediaInfo): string | null {
 +  if (describeRenderRules(plan).length === 0) return 'No render rule was recognised in the instruction.';
++  // ffmpeg silently ignores `-vf` without a video stream, so reported rules would be false.
++  if (!media.hasVideo) return 'Cannot render: no video stream was detected in the source.';
 +  if (plan.volumeFilter && !media.hasAudio) {
 +    return 'Cannot change volume: no audio stream was detected in the source.';
 +  }
@@ -97,7 +108,7 @@ index 2dbb770..49c6e17 100644
    type FFmpegArgsContext,
    type FFmpegMediaInfo,
 diff --git a/src/systems/cloud-workers/simulated-worker.ts b/src/systems/cloud-workers/simulated-worker.ts
-index d4e7b49..d983e43 100644
+index d4e7b49..238502a 100644
 --- a/src/systems/cloud-workers/simulated-worker.ts
 +++ b/src/systems/cloud-workers/simulated-worker.ts
 @@ -7,6 +7,7 @@ import { createId, nowIso, SCHEMA_VERSION } from '../../core/types/common.ts';
@@ -108,7 +119,36 @@ index d4e7b49..d983e43 100644
    type FFmpegMediaInfo,
  } from './ffmpeg-instruction-parser.ts';
  import type {
-@@ -68,6 +69,8 @@ async function renderLocalVideo(
+@@ -39,21 +40,23 @@ function runProcess(executable: string, args: string[]): Promise<ProcessResult>
+   });
+ }
+ 
+-/** Reads source duration and audio presence so time-based and audio filters can be applied safely. */
++/** Reads source duration and stream presence so time-based and audio filters can be applied safely. */
+ async function probeMedia(inputPath: string): Promise<FFmpegMediaInfo> {
+   try {
+     const { stdout } = await runProcess('ffprobe', [
+       '-v', 'error', '-show_format', '-show_streams', '-of', 'json', inputPath,
+     ]);
+     const document = JSON.parse(stdout) as {
+-      streams?: Array<{ codec_type?: string }>;
++      streams?: Array<{ codec_type?: string; disposition?: { attached_pic?: number } }>;
+       format?: { duration?: string };
+     };
+     const duration = Number(document.format?.duration ?? Number.NaN);
+-    const hasAudio = (document.streams ?? []).some((stream) => stream.codec_type === 'audio');
+-    return { durationSec: Number.isFinite(duration) ? duration : null, hasAudio };
++    const streams = document.streams ?? [];
++    const hasAudio = streams.some((stream) => stream.codec_type === 'audio');
++    const hasVideo = streams.some((stream) => stream.codec_type === 'video' && stream.disposition?.attached_pic !== 1);
++    return { durationSec: Number.isFinite(duration) ? duration : null, hasAudio, hasVideo };
+   } catch {
+-    return { durationSec: null, hasAudio: false };
++    return { durationSec: null, hasAudio: false, hasVideo: false };
+   }
+ }
+ 
+@@ -68,6 +71,8 @@ async function renderLocalVideo(
    const instruction = typeof instructions.instruction === 'string' ? instructions.instruction : '';
    const plan = buildFFmpegRenderPlan(instruction);
    const media = await probeMedia(inputPath);
@@ -117,7 +157,7 @@ index d4e7b49..d983e43 100644
    const args = buildFFmpegArgs({ plan, inputPath, outputPath, media });
    await runProcess('ffmpeg', args);
    return { path: outputPath, content: await fs.readFile(outputPath) };
-@@ -138,28 +141,28 @@ export class SimulatedWorkerAdapter implements WorkerAdapter {
+@@ -138,28 +143,28 @@ export class SimulatedWorkerAdapter implements WorkerAdapter {
      this.stageHandler =
        options?.stageHandler ??
        (async (stageName, contract) => {
@@ -166,8 +206,21 @@ index d4e7b49..d983e43 100644
            }
          }
          const payload = Buffer.from(
+diff --git a/tests/unit/app-interface.test.ts b/tests/unit/app-interface.test.ts
+index 55d2acb..e9eba56 100644
+--- a/tests/unit/app-interface.test.ts
++++ b/tests/unit/app-interface.test.ts
+@@ -308,7 +308,7 @@ describe('Application Interface System 11', () => {
+         actor: 'editor',
+         styleProfileId: instruction.styleProfile?.id ?? style.id,
+         sourceAssetIds: [source.id],
+-        instruction: 'Use slower cuts and softer zooms',
++        instruction: 'Use slower cuts and softer zooms, fade in',
+         idempotencyKey: 'integrated-project-edit-1',
+       });
+       assert.equal(started.job.state, 'AWAITING_APPROVAL');
 diff --git a/tests/unit/ffmpeg-instruction-parser.test.ts b/tests/unit/ffmpeg-instruction-parser.test.ts
-index e146200..3302490 100644
+index e146200..f427975 100644
 --- a/tests/unit/ffmpeg-instruction-parser.test.ts
 +++ b/tests/unit/ffmpeg-instruction-parser.test.ts
 @@ -1,5 +1,12 @@
@@ -184,15 +237,24 @@ index e146200..3302490 100644
  import {
    buildFFmpegArgs,
    buildFFmpegRenderPlan,
-@@ -138,3 +145,121 @@ describe('FFmpeg instruction parser', () => {
+@@ -12,7 +19,7 @@ function argsFor(instruction: string, durationSec = 20, hasAudio = true): string
+     plan,
+     inputPath: 'input.mp4',
+     outputPath: 'output.mp4',
+-    media: { durationSec, hasAudio },
++    media: { durationSec, hasAudio, hasVideo: true },
+   });
+ }
+ 
+@@ -138,3 +145,175 @@ describe('FFmpeg instruction parser', () => {
      assert.equal(args.at(-1), 'output.mp4');
    });
  });
 +
 +describe('render rule reporting and applicability', () => {
-+  const withAudio = { durationSec: 20, hasAudio: true };
++  const withAudio = { durationSec: 20, hasAudio: true, hasVideo: true };
 +
-+  function problem(instruction: string, media: { durationSec: number | null; hasAudio: boolean }): string | null {
++  function problem(instruction: string, media: parser.FFmpegMediaInfo): string | null {
 +    return parser.findRenderPlanProblem(buildFFmpegRenderPlan(instruction), media);
 +  }
 +
@@ -210,12 +272,12 @@ index e146200..3302490 100644
 +  });
 +
 +  it('reports a volume change on a source without audio', () => {
-+    assert.match(problem('make it louder', { durationSec: 20, hasAudio: false }) ?? '', /no audio/i);
++    assert.match(problem('make it louder', { durationSec: 20, hasAudio: false, hasVideo: true }) ?? '', /no audio/i);
 +  });
 +
 +  it('reports a fade-out when the duration cannot be determined', () => {
-+    assert.match(problem('fade out', { durationSec: null, hasAudio: true }) ?? '', /fade out.*duration/i);
-+    assert.equal(problem('trim to 5 seconds and fade out', { durationSec: null, hasAudio: true }), null);
++    assert.match(problem('fade out', { durationSec: null, hasAudio: true, hasVideo: true }) ?? '', /fade out.*duration/i);
++    assert.equal(problem('trim to 5 seconds and fade out', { durationSec: null, hasAudio: true, hasVideo: true }), null);
 +  });
 +
 +  it('reports a trim that starts at or beyond the end of the source', () => {
@@ -224,7 +286,7 @@ index e146200..3302490 100644
 +
 +  it('accepts applicable rules', () => {
 +    assert.equal(problem('fade in and fade out, make it louder', withAudio), null);
-+    assert.equal(problem('speed up by 2x', { durationSec: 20, hasAudio: false }), null);
++    assert.equal(problem('speed up by 2x', { durationSec: 20, hasAudio: false, hasVideo: true }), null);
 +  });
 +});
 +
@@ -232,7 +294,7 @@ index e146200..3302490 100644
 +  async function render(
 +    t: TestContext,
 +    instruction: string,
-+    source: 'silent-video' | 'empty-file' | 'directory',
++    source: 'silent-video' | 'empty-file' | 'directory' | 'audio-only' | 'audio-with-cover-art' | 'video-with-cover-art',
 +    asset: { kind?: string; storageBackend?: string } = {},
 +  ) {
 +    const directory = await mkdtemp(path.join(tmpdir(), 'ai-lab-render-'));
@@ -244,7 +306,26 @@ index e146200..3302490 100644
 +      await rm(directory, { recursive: true, force: true });
 +    });
 +    const clip = path.join(directory, 'clip.mp4');
-+    if (source === 'silent-video') {
++    const ffmpeg = (...args: string[]) => promisify(execFile)('ffmpeg', ['-hide_banner', '-loglevel', 'error', ...args]);
++    if (source === 'audio-only' || source === 'audio-with-cover-art' || source === 'video-with-cover-art') {
++      const sound = path.join(directory, 'sound.m4a');
++      const cover = path.join(directory, 'cover.png');
++      await ffmpeg('-f', 'lavfi', '-i', 'sine=duration=1', '-c:a', 'aac', sound);
++      await ffmpeg('-f', 'lavfi', '-i', 'color=red:size=1280x720', '-frames:v', '1', cover);
++      if (source === 'audio-only') {
++        await ffmpeg('-i', sound, '-c', 'copy', clip);
++      } else if (source === 'audio-with-cover-art') {
++        await ffmpeg('-i', sound, '-i', cover, '-map', '0', '-map', '1', '-c', 'copy', '-disposition:v:0', 'attached_pic', clip);
++      } else {
++        const moving = path.join(directory, 'moving.mp4');
++        await ffmpeg('-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=10:duration=1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', moving);
++        // The real video is smaller than the cover and not marked default.
++        await ffmpeg(
++          '-i', sound, '-i', moving, '-i', cover, '-map', '0', '-map', '1', '-map', '2', '-c', 'copy',
++          '-disposition:v:0', '0', '-disposition:v:1', 'attached_pic', clip,
++        );
++      }
++    } else if (source === 'silent-video') {
 +      await promisify(execFile)('ffmpeg', [
 +        '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=10:duration=1',
 +        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clip,
@@ -290,6 +371,41 @@ index e146200..3302490 100644
 +    assert.equal(result.producedAssets[0]?.kind, 'preview_video');
 +  });
 +
++  for (const source of ['audio-only', 'audio-with-cover-art'] as const) {
++    it(`fails the job when the source has no video stream (${source})`, async (t) => {
++      const result = await render(t, 'resize to 160x120, fade in', source);
++      assert.equal(result.status, 'failed');
++      assert.match(result.error?.message ?? '', /no video stream/i);
++      assert.equal(result.producedAssets.length, 0);
++    });
++  }
++
++  it('renders the real video stream, not the cover art beside it', async (t) => {
++    const result = await render(t, 'resize to 160x120', 'video-with-cover-art');
++    assert.equal(result.status, 'completed');
++    const output = path.join(process.cwd(), 'outputs', 'job-1.mp4');
++    const { stdout } = await promisify(execFile)('ffprobe', [
++      '-v', 'error', '-select_streams', 'v', '-count_frames',
++      '-show_entries', 'stream=width,height,nb_read_frames', '-of', 'csv=p=0', output,
++    ]);
++    assert.equal(stdout.trim(), '160,120,10');
++  });
++
++  it('fails the job when the source cannot be probed', async (t) => {
++    const bin = await mkdtemp(path.join(tmpdir(), 'broken-ffprobe-'));
++    await writeFile(path.join(bin, 'ffprobe'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
++    const previousPath = process.env.PATH;
++    process.env.PATH = `${bin}${path.delimiter}${previousPath ?? ''}`;
++    t.after(async () => {
++      process.env.PATH = previousPath;
++      await rm(bin, { recursive: true, force: true });
++    });
++    const result = await render(t, 'resize to 160x120', 'silent-video');
++    assert.equal(result.status, 'failed');
++    assert.match(result.error?.message ?? '', /no video stream/i);
++    assert.equal(result.producedAssets.length, 0);
++  });
++
 +  const unusableSources = [
 +    { name: 'the source file is empty', source: 'empty-file', asset: {} },
 +    { name: 'the source is not a file', source: 'directory', asset: {} },
@@ -307,7 +423,7 @@ index e146200..3302490 100644
 +  }
 +});
 diff --git a/tests/unit/interactive-cli.test.ts b/tests/unit/interactive-cli.test.ts
-index 7318164..0581c8e 100644
+index 13e82bc..9f11268 100644
 --- a/tests/unit/interactive-cli.test.ts
 +++ b/tests/unit/interactive-cli.test.ts
 @@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
@@ -328,7 +444,16 @@ index 7318164..0581c8e 100644
      const out = new Writable({
        write(chunk: Buffer | string, _encoding, callback) {
          output.push(chunk.toString());
-@@ -117,7 +117,7 @@ describe('interactive editor CLI', () => {
+@@ -123,7 +123,7 @@ describe('interactive editor CLI', () => {
+         callback();
+       },
+     });
+-    const input = Readable.from(['project sample\n', 'approval\n', 'next\n', 'signoff\n', 'edit slow cuts\n', 'approval\n', 'next\n', 'signoff\n', 'exit\n']);
++    const input = Readable.from(['project sample\n', 'approval\n', 'next\n', 'signoff\n', 'edit fade in\n', 'approval\n', 'next\n', 'signoff\n', 'exit\n']);
+ 
+     await runInteractiveEditor(fakePlatform, { input, output: out });
+ 
+@@ -168,7 +168,7 @@ describe('interactive editor CLI', () => {
        'project sample\n',
        `load "${firstPath}"\n`,
        `load "${secondPath}"\n`,
@@ -337,7 +462,7 @@ index 7318164..0581c8e 100644
        'exit\n',
      ]);
      const out = new Writable({
-@@ -130,4 +130,75 @@ describe('interactive editor CLI', () => {
+@@ -181,4 +181,75 @@ describe('interactive editor CLI', () => {
  
      assert.deepEqual(jobSources, [['second.mp4']]);
    });
