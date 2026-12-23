@@ -194,10 +194,12 @@ When command execution is permitted, run `npm run typecheck`, `npm test`, and `n
 - `edit` sends only the newest `original_video` of the active project; before, the first loaded video was edited.
 - Checker PASS; mutation check went red and back to green. `scripts/check.sh`: 136 passed, 0 failed.
 
-## CARD-003: Reject Unrecognised Edit Instructions (BLOCKED, not merged)
-- Rejected by the Checker five times, twice in the resumed pass. The latest work is in `tasks/blocked/CARD-003.patch`; details are in `tasks/BACKLOG.md`.
-- Until it is merged, an unrecognised instruction still re-encodes the video unchanged.
-- The patch applies with `git apply` and passes 197 of 197 tests, but trims overrun when the audio or video track starts late.
+## CARD-003: Reject Unrecognised Edit Instructions (ACCEPTED on `fix/card-003-reject-unknown-instructions`, not yet merged)
+- An unrecognised instruction is now rejected; a recognised one prints the render rules applied.
+- Render timing follows the video stream. Trims stay exact when a track starts late, and late audio keeps its place under speed changes.
+- A render with no video frame, or a volume rule with no real audio to act on, fails and leaves no file.
+- A percentage or dB value without "by" (`reduce volume 50%`) now means "by" for reduce and lower. It used to be ignored.
+- Eight earlier and intermediate Checker rejections, then PASS. Mutation checks (audio padding, output limit, priming skip) went red and back to green. `scripts/check.sh`: 217 passed, 0 failed.
 
 ## CARD-004: Final Export Only After Sign-off (2026-12-22, ACCEPTED, `758d3d8`)
 - Explicit sign-off writes a `final_export` copy of the job's own preview, verified by hash. A job with no rendered preview is refused.
@@ -214,4 +216,4 @@ When command execution is permitted, run `npm run typecheck`, `npm test`, and `n
 - Checker PASS; mutation checks went red and back to green. `scripts/check.sh`: 160 passed, 0 failed.
 
 ## Status: PAUSED
-Open items are in `tasks/BACKLOG.md`. Say `resume project` to continue from `tasks/RUN_STATE.json`.
+CARD-003 awaits review and merge of its pull request. Open items are in `tasks/BACKLOG.md`.
