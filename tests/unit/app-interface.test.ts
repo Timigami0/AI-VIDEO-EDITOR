@@ -311,7 +311,7 @@ describe('Application Interface System 11', () => {
         actor: 'editor',
         styleProfileId: instruction.styleProfile?.id ?? style.id,
         sourceAssetIds: [source.id],
-        instruction: 'Use slower cuts and softer zooms',
+        instruction: 'Use slower cuts and softer zooms, fade in',
         idempotencyKey: 'integrated-project-edit-1',
       });
       assert.equal(started.job.state, 'AWAITING_APPROVAL');

@@ -20,6 +20,8 @@ export { SimulatedWorkerAdapter, type SimulatedStageHandler } from './simulated-
 export {
   buildFFmpegArgs,
   buildFFmpegRenderPlan,
+  describeRenderRules,
+  findRenderPlanProblem,
   parseTimeToken,
   type FFmpegArgsContext,
   type FFmpegMediaInfo,

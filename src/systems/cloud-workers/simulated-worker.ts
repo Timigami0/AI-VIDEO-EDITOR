@@ -7,6 +7,7 @@ import { createId, nowIso, SCHEMA_VERSION } from '../../core/types/common.ts';
 import {
   buildFFmpegArgs,
   buildFFmpegRenderPlan,
+  findRenderPlanProblem,
   type FFmpegMediaInfo,
 } from './ffmpeg-instruction-parser.ts';
 import type {
@@ -39,21 +40,132 @@ function runProcess(executable: string, args: string[]): Promise<ProcessResult> 
   });
 }
 
-/** Reads source duration and audio presence so time-based and audio filters can be applied safely. */
+function parseSeconds(value: string | undefined): number | null {
+  const seconds = Number.parseFloat(value ?? '');
+  return Number.isFinite(seconds) ? seconds : null;
+}
+
+interface ProbedStream {
+  index: number;
+  codec_type?: string;
+  codec_name?: string;
+  start_time?: string;
+  duration?: string;
+  disposition?: { attached_pic?: number };
+}
+
+/** Codecs whose encoder priming can decode as a silent first frame, and whose last frame can be padding. */
+const PADDED_CODECS = new Set(['aac', 'mp3']);
+
+/** Start, end and last packet start of one stream from its packets, for containers that store no stream duration (e.g. Matroska). */
+async function measureStream(inputPath: string, index: number): Promise<{ start: number; end: number; last: number } | null> {
+  const { stdout } = await runProcess('ffprobe', [
+    '-v', 'error', '-select_streams', String(index),
+    '-show_entries', 'packet=pts_time,duration_time', '-of', 'csv=p=0', inputPath,
+  ]);
+  let start = Infinity;
+  let end = -Infinity;
+  let last = -Infinity;
+  for (const line of stdout.split('\n')) {
+    const [pts, duration] = line.split(',');
+    const time = parseSeconds(pts);
+    if (time === null) continue;
+    start = Math.min(start, time);
+    last = Math.max(last, time);
+    end = Math.max(end, time + (parseSeconds(duration) ?? 0));
+  }
+  return end > start ? { start, end, last } : null;
+}
+
+/**
+ * Where a late audio stream starts to carry sound, on the stream's own timeline. The decoder already drops
+ * priming for some codecs (Opus, Vorbis); for the others the first decoded frame is the priming itself.
+ */
+async function measureContentStart(inputPath: string, stream: ProbedStream): Promise<number | null> {
+  const { stdout } = await runProcess('ffprobe', [
+    '-v', 'error', '-select_streams', String(stream.index), '-read_intervals', '%+#5',
+    '-show_entries', 'frame=pts_time', '-of', 'csv=p=0', inputPath,
+  ]);
+  const times = stdout.split('\n').map((line) => parseSeconds(line)).filter((time) => time !== null);
+  return times[PADDED_CODECS.has(stream.codec_name ?? '') ? 1 : 0] ?? null;
+}
+
+/** Where an audio stream's sound ends, on the stream's own timeline. */
+async function measureContentEnd(inputPath: string, stream: ProbedStream): Promise<number | null> {
+  const duration = parseSeconds(stream.duration);
+  if (duration !== null && duration > 0) return (parseSeconds(stream.start_time) ?? 0) + duration;
+  const span = await measureStream(inputPath, stream.index);
+  if (!span) return null;
+  // Without a stored duration the padding in the last frame cannot be told apart from sound.
+  return PADDED_CODECS.has(stream.codec_name ?? '') ? span.last : span.end;
+}
+
+/**
+ * Reads stream presence and the video stream's own timing, so time-based and audio filters can be applied safely.
+ * The container duration is never used: audio may run longer than the video.
+ */
 async function probeMedia(inputPath: string): Promise<FFmpegMediaInfo> {
   try {
     const { stdout } = await runProcess('ffprobe', [
       '-v', 'error', '-show_format', '-show_streams', '-of', 'json', inputPath,
     ]);
     const document = JSON.parse(stdout) as {
-      streams?: Array<{ codec_type?: string }>;
-      format?: { duration?: string };
+      streams?: ProbedStream[];
+      format?: { start_time?: string };
     };
-    const duration = Number(document.format?.duration ?? Number.NaN);
-    const hasAudio = (document.streams ?? []).some((stream) => stream.codec_type === 'audio');
-    return { durationSec: Number.isFinite(duration) ? duration : null, hasAudio };
+    const streams = document.streams ?? [];
+    const audio = streams.filter((stream) => stream.codec_type === 'audio');
+    const hasAudio = audio.length > 0;
+    // FFmpeg shifts timestamps so that the file, not any one stream, starts at zero.
+    const fileStart = parseSeconds(document.format?.start_time) ?? 0;
+    // The latest start: which track FFmpeg picks is not known here, and padding an earlier one changes nothing.
+    const audioStartSec = Math.max(0, ...audio.map((stream) => (parseSeconds(stream.start_time) ?? 0) - fileStart));
+    const contentStarts: number[] = [];
+    const contentEnds: number[] = [];
+    for (const stream of audio) {
+      const start = (parseSeconds(stream.start_time) ?? 0) - fileStart;
+      // Only a late track has its priming on the output's timeline.
+      const content = start > 0 ? await measureContentStart(inputPath, stream) : null;
+      contentStarts.push(content === null ? start : content - fileStart);
+      const end = await measureContentEnd(inputPath, stream);
+      if (end !== null) contentEnds.push(end - fileStart);
+    }
+    const audioContentStartSec = Math.max(0, ...contentStarts);
+    const audioEndSec = contentEnds.length > 0 ? Math.max(...contentEnds) : undefined;
+    const video = streams.find((stream) => stream.codec_type === 'video' && stream.disposition?.attached_pic !== 1);
+    if (!video) return { durationSec: null, hasAudio, hasVideo: false };
+    const start = parseSeconds(video.start_time) ?? 0;
+    const duration = parseSeconds(video.duration);
+    const span = duration !== null && duration > 0
+      ? { start, end: start + duration }
+      : await measureStream(inputPath, video.index);
+    return {
+      durationSec: span ? span.end - fileStart : null,
+      videoStartSec: span ? Math.max(0, span.start - fileStart) : 0,
+      audioStartSec,
+      audioContentStartSec,
+      ...(audioEndSec === undefined ? {} : { audioEndSec }),
+      hasAudio,
+      hasVideo: true,
+    };
   } catch {
-    return { durationSec: null, hasAudio: false };
+    return { durationSec: null, hasAudio: false, hasVideo: false };
+  }
+}
+
+/**
+ * Whether the first video (`v`) or audio (`a`) stream of a file has at least one decodable frame.
+ * Reads several packets because the first AAC packet is encoder padding that decodes to nothing.
+ */
+async function hasFrame(filePath: string, stream: 'v' | 'a'): Promise<boolean> {
+  try {
+    const { stdout } = await runProcess('ffprobe', [
+      '-v', 'error', '-select_streams', `${stream}:0`, '-read_intervals', '%+#20',
+      '-show_entries', 'frame=media_type', '-of', 'csv=p=0', filePath,
+    ]);
+    return stdout.trim() !== '';
+  } catch {
+    return false;
   }
 }
 
@@ -68,9 +180,21 @@ async function renderLocalVideo(
   const instruction = typeof instructions.instruction === 'string' ? instructions.instruction : '';
   const plan = buildFFmpegRenderPlan(instruction);
   const media = await probeMedia(inputPath);
+  const problem = findRenderPlanProblem(plan, media);
+  if (problem) throw new Error(problem);
   const args = buildFFmpegArgs({ plan, inputPath, outputPath, media });
-  await runProcess('ffmpeg', args);
-  return { path: outputPath, content: await fs.readFile(outputPath) };
+  try {
+    await runProcess('ffmpeg', args);
+    // FFmpeg exits 0 even when a trim leaves nothing to encode.
+    if (!(await hasFrame(outputPath, 'v'))) throw new Error('The render produced no video frame.');
+    if (plan.volumeFilter && !(await hasFrame(outputPath, 'a'))) {
+      throw new Error('Cannot change volume: the render contains no audio.');
+    }
+    return { path: outputPath, content: await fs.readFile(outputPath) };
+  } catch (error) {
+    await fs.rm(outputPath, { force: true });
+    throw error;
+  }
 }
 
 export type SimulatedStageHandler = (
@@ -138,28 +262,28 @@ export class SimulatedWorkerAdapter implements WorkerAdapter {
     this.stageHandler =
       options?.stageHandler ??
       (async (stageName, contract) => {
-        if (stageName === 'render_preview' && this.ffmpegRenderingEnabled && this.assetRoot) {
+        // With rendering enabled, a preview is either really rendered or the job fails: never simulated.
+        if (stageName === 'render_preview' && this.ffmpegRenderingEnabled) {
           const source = contract.inputAssets.find((asset) => asset.kind === 'original_video' && asset.storageBackend === 'local_fs');
-          if (source) {
-            const sourcePath = safeResolvePath(this.assetRoot, source.storageRef);
-            try {
-              const stat = await fs.stat(sourcePath);
-              if (stat.isFile() && stat.size > 0) {
-                const rendered = await renderLocalVideo(sourcePath, contract.jobId, contract.instructions);
-                return {
-                  producedAsset: {
-                    kind: 'preview_video',
-                    fileName: path.basename(rendered.path),
-                    mimeType: 'video/mp4',
-                    content: rendered.content,
-                    metadata: { renderedWith: 'ffmpeg' },
-                  },
-                  cursorPatch: { [`completed_${stageName}`]: true, renderedWith: 'ffmpeg' },
-                };
-              }
-            } catch (error) {
-              return { failReason: `Local ffmpeg render failed: ${error instanceof Error ? error.message : String(error)}` };
+          const sourcePath = source && this.assetRoot ? safeResolvePath(this.assetRoot, source.storageRef) : null;
+          try {
+            const stat = sourcePath ? await fs.stat(sourcePath) : null;
+            if (!sourcePath || !stat?.isFile() || stat.size === 0) {
+              throw new Error('No non-empty local video source is available to render.');
             }
+            const rendered = await renderLocalVideo(sourcePath, contract.jobId, contract.instructions);
+            return {
+              producedAsset: {
+                kind: 'preview_video',
+                fileName: path.basename(rendered.path),
+                mimeType: 'video/mp4',
+                content: rendered.content,
+                metadata: { renderedWith: 'ffmpeg' },
+              },
+              cursorPatch: { [`completed_${stageName}`]: true, renderedWith: 'ffmpeg' },
+            };
+          } catch (error) {
+            return { failReason: `Local ffmpeg render failed: ${error instanceof Error ? error.message : String(error)}` };
           }
         }
         const payload = Buffer.from(

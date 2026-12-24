@@ -7,7 +7,7 @@
 export interface FFmpegRenderPlan {
   /** `-ss` seek offset in seconds; `null` means "start at the beginning". */
   startSeconds: number | null;
-  /** `-t` output duration in seconds; `null` means "keep the remaining source". */
+  /** `-t` length of source to keep, in seconds and before any speed change; `null` means "keep the remaining source". */
   durationSeconds: number | null;
   /** `scale=W:H` target size; `null` means "keep the source resolution". */
   scale: { width: number; height: number } | null;
@@ -20,10 +20,20 @@ export interface FFmpegRenderPlan {
 }
 
 export interface FFmpegMediaInfo {
-  /** Source duration in seconds, or `null` when it could not be probed. */
+  /** Where the video stream ends, in seconds from the start of the file, or `null` when it could not be probed. */
   durationSec: number | null;
+  /** Where the video stream starts, in seconds from the start of the file; `0` when omitted. */
+  videoStartSec?: number;
+  /** Where the latest-starting audio stream starts, in seconds from the start of the file; `0` when omitted. */
+  audioStartSec?: number;
+  /** Where the real sound of that stream starts, past any encoder priming; `audioStartSec` when omitted. */
+  audioContentStartSec?: number;
+  /** Where the audio ends, in seconds from the start of the file; unchecked when omitted. */
+  audioEndSec?: number;
   /** Whether the source contains an audio stream. */
   hasAudio: boolean;
+  /** Whether the source contains a real video stream; attached cover art does not count. */
+  hasVideo: boolean;
 }
 
 export interface FFmpegArgsContext {
@@ -47,13 +57,15 @@ const SLOW_DOWN_PATTERN = /\bslow\s*(?:it\s+)?down\s*(?:by\s*)?(\d+(?:\.\d+)?)\s
 const SLOW_DOWN_TO_PATTERN = /\bslow\s*(?:it\s+)?down\s+to\s+(\d+(?:\.\d+)?)\s*x\b/i;
 const FADE_IN_PATTERN = /\bfade[\s-]*in\b(?:\s+(?:over|for|during|in)\s+(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds)?)?/i;
 const FADE_OUT_PATTERN = /\bfade[\s-]*out\b(?:\s+(?:over|for|during|in)\s+(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds)?)?/i;
-const REDUCE_VOLUME_PATTERN = /\b(?:reduce|lower|decrease|turn\s+down|drop)\s+(?:the\s+)?volume\b(?:\s+(by|to)\s+(\d+(?:\.\d+)?)\s*(%|percent|db|decibels?))?/i;
+const REDUCE_VOLUME_PATTERN = /\b(?:reduce|lower|decrease|turn\s+down|drop)\s+(?:the\s+)?volume\b(?:\s+(?:(by|to)\s+|(?=\d+(?:\.\d+)?\s*(?:%|percent|db|decibels?)))(\d+(?:\.\d+)?)\s*(%|percent|db|decibels?))?/i;
 const BOOST_VOLUME_PATTERN = /\b(?:increase|boost|raise)\s+(?:the\s+)?volume\b(?:\s+(by|to)\s+(\d+(?:\.\d+)?)\s*(%|percent|db|decibels?))?/i;
 const LOUDER_PATTERN = /\blouder\b(?:\s+(by|to)\s+(\d+(?:\.\d+)?)\s*(%|percent|db|decibels?))?/i;
 
 const DEFAULT_FADE_SECONDS = 1;
 const DEFAULT_REDUCE_VOLUME_FACTOR = 0.7;
 const DEFAULT_BOOST_VOLUME_FACTOR = 1.2;
+// Containers round timestamps to the millisecond, so a smaller overlap with the audio is not real.
+const TIMESTAMP_PRECISION_SEC = 0.001;
 
 function formatNumber(value: number): string {
   return String(Number(value.toFixed(6)));
@@ -224,10 +236,18 @@ export function buildFFmpegRenderPlan(instruction: string): FFmpegRenderPlan {
   };
 }
 
-function resolveTrimmedDuration(plan: FFmpegRenderPlan, sourceDurationSec: number | null): number | null {
-  if (plan.durationSeconds !== null) return plan.durationSeconds;
-  if (sourceDurationSec === null) return null;
-  return Math.max(0, sourceDurationSec - (plan.startSeconds ?? 0));
+/** Length of video left after trimming, before any speed change. A requested length cannot exceed what the video has. */
+function resolveTrimmedDuration(plan: FFmpegRenderPlan, videoEndSec: number | null): number | null {
+  if (videoEndSec === null) return null;
+  const remaining = Math.max(0, videoEndSec - (plan.startSeconds ?? 0));
+  return plan.durationSeconds === null ? remaining : Math.min(plan.durationSeconds, remaining);
+}
+
+/** Length of source the render is limited to, or `null` when the source is not limited. */
+function resolveKeepSeconds(plan: FFmpegRenderPlan, videoEndSec: number | null): number | null {
+  const keep = plan.durationSeconds
+    ?? (plan.startSeconds !== null ? resolveTrimmedDuration(plan, videoEndSec) : null);
+  return keep !== null && keep > 0 ? keep : null;
 }
 
 function buildAtempoChain(factor: number): string[] {
@@ -251,6 +271,7 @@ function buildAtempoChain(factor: number): string[] {
 function buildVideoFilters(
   plan: FFmpegRenderPlan,
   trimmedDurationSec: number | null,
+  videoStartSec: number,
 ): string[] {
   const filters: string[] = [];
   if (plan.scale) {
@@ -264,7 +285,8 @@ function buildVideoFilters(
     );
   }
   if (plan.fadeInDurationSec !== null) {
-    filters.push(`fade=t=in:st=0:d=${formatNumber(plan.fadeInDurationSec)}`);
+    const start = Math.max(0, videoStartSec - (plan.startSeconds ?? 0)) / (plan.speedFactor ?? 1);
+    filters.push(`fade=t=in:st=${formatNumber(start)}:d=${formatNumber(plan.fadeInDurationSec)}`);
   }
   if (plan.fadeOutDurationSec !== null && trimmedDurationSec !== null && trimmedDurationSec > 0) {
     const outputDuration = plan.speedFactor !== null && plan.speedFactor > 0
@@ -297,19 +319,23 @@ export function buildFFmpegArgs(context: FFmpegArgsContext): string[] {
   if (plan.startSeconds !== null && plan.startSeconds > 0) {
     args.push('-ss', formatNumber(plan.startSeconds));
   }
-  args.push('-i', inputPath);
-
-  const requestedTrim = plan.startSeconds !== null || plan.durationSeconds !== null;
   const trimmedDuration = resolveTrimmedDuration(plan, media.durationSec);
-  if (requestedTrim && trimmedDuration !== null && trimmedDuration > 0) {
-    args.push('-t', formatNumber(trimmedDuration));
-  }
+  const keepSeconds = resolveKeepSeconds(plan, media.durationSec);
+  // Placed before `-i` so it limits the source, not the output of a speed change.
+  if (keepSeconds !== null) args.push('-t', formatNumber(keepSeconds));
+  args.push('-i', inputPath);
+  // The input limit counts from each stream's first frame, so a track that starts late would overrun the trim.
+  if (keepSeconds !== null) args.push('-t', formatNumber(keepSeconds / (plan.speedFactor ?? 1)));
 
-  const videoFilters = buildVideoFilters(plan, trimmedDuration);
+  const videoFilters = buildVideoFilters(plan, trimmedDuration, media.videoStartSec ?? 0);
   if (videoFilters.length > 0) args.push('-vf', videoFilters.join(','));
 
   const audioFilters = buildAudioFilters(plan);
-  if (media.hasAudio && audioFilters.length > 0) args.push('-af', audioFilters.join(','));
+  if (media.hasAudio && audioFilters.length > 0) {
+    // `atempo` does not scale a stream's start offset, so a late start is filled with silence first.
+    if ((media.audioStartSec ?? 0) > (plan.startSeconds ?? 0)) audioFilters.unshift('aresample=first_pts=0');
+    args.push('-af', audioFilters.join(','));
+  }
 
   args.push(
     '-c:v', 'libx264',
@@ -320,4 +346,51 @@ export function buildFFmpegArgs(context: FFmpegArgsContext): string[] {
     outputPath,
   );
   return args;
+}
+
+/** Readable list of the rules in a plan; empty when the instruction matched none. */
+export function describeRenderRules(plan: FFmpegRenderPlan): string[] {
+  const rules: string[] = [];
+  if (plan.startSeconds !== null) rules.push(`start at ${formatNumber(plan.startSeconds)}s`);
+  if (plan.durationSeconds !== null) rules.push(`keep ${formatNumber(plan.durationSeconds)}s`);
+  if (plan.scale) rules.push(`resize to ${plan.scale.width}x${plan.scale.height}`);
+  if (plan.speedFactor !== null) rules.push(`speed ${formatNumber(plan.speedFactor)}x`);
+  if (plan.fadeInDurationSec !== null) rules.push(`fade in over ${formatNumber(plan.fadeInDurationSec)}s`);
+  if (plan.fadeOutDurationSec !== null) rules.push(`fade out over ${formatNumber(plan.fadeOutDurationSec)}s`);
+  if (plan.volumeFilter) {
+    const value = plan.volumeFilter.slice('volume='.length);
+    if (value.endsWith('dB')) rules.push(`volume ${value.startsWith('-') ? '' : '+'}${value}`);
+    else rules.push(`volume at ${formatNumber(Number(value) * 100)}%`);
+  }
+  return rules;
+}
+
+/** Why a plan cannot be rendered against this source, or `null` when every rule can be applied. */
+export function findRenderPlanProblem(plan: FFmpegRenderPlan, media: FFmpegMediaInfo): string | null {
+  if (describeRenderRules(plan).length === 0) return 'No render rule was recognised in the instruction.';
+  // ffmpeg silently ignores `-vf` without a video stream, so reported rules would be false.
+  if (!media.hasVideo) return 'Cannot render: no video stream was detected in the source.';
+  if (plan.volumeFilter && !media.hasAudio) {
+    return 'Cannot change volume: no audio stream was detected in the source.';
+  }
+  if (plan.startSeconds !== null && media.durationSec === null) {
+    return 'Cannot trim: the video duration could not be determined.';
+  }
+  if (plan.startSeconds !== null && media.durationSec !== null && plan.startSeconds >= media.durationSec) {
+    return 'Cannot trim: the start time is at or beyond the end of the video.';
+  }
+  // Checked on the source, because silence padded in front of a late track is not audio.
+  const keepSeconds = resolveKeepSeconds(plan, media.durationSec);
+  const audioStartSec = media.audioContentStartSec ?? media.audioStartSec ?? 0;
+  const startsAfterKeptPart = keepSeconds !== null
+    && audioStartSec >= (plan.startSeconds ?? 0) + keepSeconds - TIMESTAMP_PRECISION_SEC;
+  const endsBeforeKeptPart = plan.startSeconds !== null && plan.startSeconds > 0 && media.audioEndSec !== undefined
+    && plan.startSeconds >= media.audioEndSec - TIMESTAMP_PRECISION_SEC;
+  if (plan.volumeFilter && (startsAfterKeptPart || endsBeforeKeptPart)) {
+    return 'Cannot change volume: the kept part of the source contains no audio.';
+  }
+  if (plan.fadeOutDurationSec !== null && media.durationSec === null) {
+    return 'Cannot fade out: the video duration could not be determined.';
+  }
+  return null;
 }

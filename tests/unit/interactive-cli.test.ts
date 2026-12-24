@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { describe, it } from 'node:test';
-import type { AILabPlatform } from '../../src/index.ts';
+import { createAILabPlatform, type AILabPlatform } from '../../src/index.ts';
 import { runInteractiveEditor } from '../../src/interactive-cli.ts';
 
 describe('interactive editor CLI', () => {
@@ -67,7 +67,7 @@ describe('interactive editor CLI', () => {
       qualityAssurance: { runQualityAssurance: async () => report },
       shutdown: () => {},
     } as unknown as AILabPlatform;
-    const input = Readable.from(['project sample\n', 'edit slow cuts\n', 'signoff\n', 'qa\n', 'signoff\n', 'exit\n']);
+    const input = Readable.from(['project sample\n', 'edit fade in\n', 'signoff\n', 'qa\n', 'signoff\n', 'exit\n']);
     const out = new Writable({
       write(chunk: Buffer | string, _encoding, callback) {
         output.push(chunk.toString());
@@ -123,7 +123,7 @@ describe('interactive editor CLI', () => {
         callback();
       },
     });
-    const input = Readable.from(['project sample\n', 'approval\n', 'next\n', 'signoff\n', 'edit slow cuts\n', 'approval\n', 'next\n', 'signoff\n', 'exit\n']);
+    const input = Readable.from(['project sample\n', 'approval\n', 'next\n', 'signoff\n', 'edit fade in\n', 'approval\n', 'next\n', 'signoff\n', 'exit\n']);
 
     await runInteractiveEditor(fakePlatform, { input, output: out });
 
@@ -178,7 +178,7 @@ describe('interactive editor CLI', () => {
         callback();
       },
     });
-    const input = Readable.from(['project sample\n', 'edit slow cuts\n', 'qa\n', 'signoff\n', 'exit\n']);
+    const input = Readable.from(['project sample\n', 'edit fade in\n', 'qa\n', 'signoff\n', 'exit\n']);
 
     await runInteractiveEditor(fakePlatform, { input, output: out });
 
@@ -223,7 +223,7 @@ describe('interactive editor CLI', () => {
       'project sample\n',
       `load "${firstPath}"\n`,
       `load "${secondPath}"\n`,
-      'edit slow cuts\n',
+      'edit fade in\n',
       'exit\n',
     ]);
     const out = new Writable({
@@ -235,5 +235,76 @@ describe('interactive editor CLI', () => {
     await runInteractiveEditor(fakePlatform, { input, output: out });
 
     assert.deepEqual(jobSources, [['second.mp4']]);
+  });
+
+  async function runEdits(lines: string[]): Promise<{ transcript: string; calls: string[] }> {
+    let transcript = '';
+    const calls: string[] = [];
+    const fakePlatform = {
+      styleIntelligence: { listProfiles: () => [{ id: 'style-1' }] },
+      resourceManager: { getSystemMode: () => 'SLEEP' },
+      registry: { listProjectAssets: (_projectId: string, kind: string) => (kind === 'original_video' ? [{ id: 'source-1' }] : []) },
+      appInterface: {
+        submitInstruction: async () => {
+          calls.push('submitInstruction');
+          return { style: { appliedRules: [] }, styleProfile: { id: 'style-1' } };
+        },
+        startEditingJob: async () => {
+          calls.push('startEditingJob');
+          return { job: { id: 'job-1', state: 'AWAITING_APPROVAL' }, dispatch: {}, deduplicated: false };
+        },
+        beginApproval: async () => ({ id: 'approval-1', currentStep: 'review_preview' }),
+      },
+      shutdown: () => {},
+    } as unknown as AILabPlatform;
+    const out = new Writable({
+      write(chunk: Buffer | string, _encoding, callback) {
+        transcript += chunk.toString();
+        callback();
+      },
+    });
+    await runInteractiveEditor(fakePlatform, { input: Readable.from(['project sample\n', ...lines, 'exit\n']), output: out });
+    return { transcript, calls };
+  }
+
+  for (const line of ['edit make it more cinematic', 'make it more cinematic']) {
+    it(`rejects "${line}" before anything is persisted or queued`, async () => {
+      const { transcript, calls } = await runEdits([`${line}\n`]);
+
+      assert.deepEqual(calls, []);
+      assert.match(transcript, /Instruction not recognised/);
+      assert.match(transcript, /Supported edits:.*trim.*resize.*speed.*fade.*volume/i);
+    });
+  }
+
+  it('prints the render rules applied after a successful edit', async () => {
+    const { transcript, calls } = await runEdits(['edit resize to 640x360 and fade in\n']);
+
+    assert.deepEqual(calls, ['submitInstruction', 'startEditingJob']);
+    assert.match(transcript, /Render rules applied: resize to 640x360; fade in over 1s\./);
+  });
+
+  it('does not report a render or start a review for an empty source video', async (t) => {
+    const directory = await fs.mkdtemp(join(tmpdir(), 'ai-lab-cli-'));
+    t.after(() => fs.rm(directory, { recursive: true, force: true }));
+    const emptyPath = join(directory, 'empty.mp4');
+    await fs.writeFile(emptyPath, '');
+    const platform = createAILabPlatform({
+      envMap: { AI_LAB_ENV: 'test', AI_LAB_DATA_DIR: directory, AI_LAB_DB_PATH: ':memory:' },
+      logSink: () => {},
+    });
+    let transcript = '';
+    const out = new Writable({
+      write(chunk: Buffer | string, _encoding, callback) {
+        transcript += chunk.toString();
+        callback();
+      },
+    });
+    const input = Readable.from(['project sample\n', `load "${emptyPath}"\n`, 'edit fade in\n', 'exit\n']);
+
+    await runInteractiveEditor(platform, { input, output: out });
+
+    assert.doesNotMatch(transcript, /Render rules applied|AWAITING_APPROVAL/, transcript);
+    assert.match(transcript, /Local ffmpeg render failed: .*local video source/i, transcript);
   });
 });

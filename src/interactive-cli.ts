@@ -4,12 +4,18 @@ import { createInterface } from 'node:readline/promises';
 import { basename, extname, resolve } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { APPROVAL_STEPS } from './systems/approval-workflow/index.ts';
+import { buildFFmpegRenderPlan, describeRenderRules } from './systems/cloud-workers/index.ts';
 import type { AILabPlatform } from './index.ts';
 
 interface InteractiveCliOptions {
   input?: Readable;
   output?: Writable;
 }
+
+const SUPPORTED_EDITS =
+  'trim (e.g. "trim the first 5 seconds", "trim to 8 seconds", "cut from 00:00:10 to 00:00:25"), '
+  + 'resize ("resize to 1280x720"), speed ("speed up by 1.5x", "slow down by 2x"), '
+  + 'fade ("fade in", "fade out"), volume ("reduce volume by 30%", "make it louder")';
 
 const VIDEO_MIME_TYPES: Record<string, string> = {
   '.mp4': 'video/mp4',
@@ -134,6 +140,11 @@ export async function runInteractiveEditor(
             write('Usage: edit <natural-language instruction>');
             continue;
           }
+          const renderRules = describeRenderRules(buildFFmpegRenderPlan(instruction));
+          if (renderRules.length === 0) {
+            write(`Instruction not recognised; nothing was changed. Supported edits: ${SUPPORTED_EDITS}.`);
+            continue;
+          }
           if (!styleProfileId) {
             write('No style profile is available.');
             continue;
@@ -170,6 +181,7 @@ export async function runInteractiveEditor(
             write(started.job.error?.message ?? 'Job is not ready for review; no approval was started.');
             continue;
           }
+          write(`Render rules applied: ${renderRules.join('; ')}.`);
           qaReviewedReportId = undefined;
           const qaAssetId = platform.registry.listProjectAssets(projectId, 'preview_video')
             .filter((asset) => asset.metadata.jobId === activeJobId)
