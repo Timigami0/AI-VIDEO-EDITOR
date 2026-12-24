@@ -10,7 +10,7 @@ Found by reading the code on 2026-12-22; not yet reproduced.
 `src/systems/cloud-workers/simulated-worker.ts` returns the rendered file as `contentBase64`.
 Node's maximum string length (about 512 MiB of characters) caps this at roughly 400 MB of video.
 
-## CARD-003: ACCEPTED, awaiting merge
+## CARD-003: merged (PR #2, `36e0d44`)
 Known limits of the merged behaviour (accepted by the Checker):
 - `increase volume 50%` and `make it louder 50%` (no "by") still apply the default 120%.
 - `trim 00:00:01 to 00:00:03` is read as "keep 1s".
@@ -35,3 +35,7 @@ Known limits of the merged behaviour (accepted by the Checker):
   Exports are under `<asset root>/APPLICATIONS/VIDEO-EDITOR/EXPORTS/<project>/`.
 - A crash between writing the export file and recording it leaves a file that blocks a retry for that job.
 - Concurrent sign-offs of one job could write two exports.
+
+## From the 2026-12-24 product run (not fixed)
+- After sign-off, `approval` reports "completed" but still shows `approve_final_export: in_progress`.
+- `edit` prints "Rules applied: none" (style rules) just above "Render rules applied: ...", which reads as a contradiction.

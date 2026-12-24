@@ -1,9 +1,9 @@
 {
   "status": "PAUSED",
-  "branch": "fix/card-003-reject-unknown-instructions",
+  "branch": "claude/magical-brahmagupta-ognyx7",
   "active_card": null,
   "next_card": null,
-  "step": "awaiting_merge_of_CARD-003_pr",
+  "step": "idle_all_cards_merged",
   "pushes_used": 1,
   "push_cap": 2,
   "pause_command": "pause project",
@@ -24,7 +24,9 @@
       "status": "ACCEPTED",
       "reject_count": 6,
       "rejects_since_unblock": 1,
-      "checker": "PASS"
+      "checker": "PASS",
+      "commit": "c9532b5",
+      "merge_commit": "36e0d44"
     },
     "CARD-004": {
       "status": "ACCEPTED",
@@ -54,6 +56,7 @@
     "Resumed: user unblocked CARD-003 again with 2 more pushes (cap 8). Two failures in this pass set it back to BLOCKED.",
     "CARD-003 reject after resume (1 of 2): audio check read one packet, so normal AAC volume edits were rejected.",
     "CARD-003 reject after resume (2 of 2): input-side -t overruns when a track starts late. BLOCKED; not merged. 1 push left of the cap.",
-    "2026-12-23: fresh branch from main e2748ba (push cap 2). One Checker FAIL (priming-only audio range), then PASS. Patch file removed."
+    "2026-12-23: fresh branch from main e2748ba (push cap 2). One Checker FAIL (priming-only audio range), then PASS. Patch file removed.",
+    "2026-12-24: CARD-003 merged into main (PR #2). Records updated and README demo added."
   ]
 }
