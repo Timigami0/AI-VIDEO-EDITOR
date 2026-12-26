@@ -194,7 +194,7 @@ When command execution is permitted, run `npm run typecheck`, `npm test`, and `n
 - `edit` sends only the newest `original_video` of the active project; before, the first loaded video was edited.
 - Checker PASS; mutation check went red and back to green. `scripts/check.sh`: 136 passed, 0 failed.
 
-## CARD-003: Reject Unrecognised Edit Instructions (ACCEPTED on `fix/card-003-reject-unknown-instructions`, not yet merged)
+## CARD-003: Reject Unrecognised Edit Instructions (2026-12-23, ACCEPTED, `c9532b5`, merged in PR #2 as `36e0d44`)
 - An unrecognised instruction is now rejected; a recognised one prints the render rules applied.
 - Render timing follows the video stream. Trims stay exact when a track starts late, and late audio keeps its place under speed changes.
 - A render with no video frame, or a volume rule with no real audio to act on, fails and leaves no file.
@@ -215,5 +215,10 @@ When command execution is permitted, run `npm run typecheck`, `npm test`, and `n
 - The CLI's `qa`, `signoff` and post-edit QA use the active job only. With no active job, `qa` still shows the project's latest report.
 - Checker PASS; mutation checks went red and back to green. `scripts/check.sh`: 160 passed, 0 failed.
 
+## Demo Recording and Product Check (2026-12-24)
+- Ran the CLI end to end on a generated clip: early sign-off, a second edit during review and an unknown instruction were refused. The export matched the preview byte for byte, at 6.0s and 3 dB quieter.
+- Added `docs/media/demo.gif` (30s) to the README and corrected the Node version there.
+- Not tested: real camera footage, Windows.
+
 ## Status: PAUSED
-CARD-003 awaits review and merge of its pull request. Open items are in `tasks/BACKLOG.md`.
+All cards, CARD-001 to CARD-006, are merged into `main`. Open items are in `tasks/BACKLOG.md`.
